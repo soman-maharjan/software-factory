@@ -104,6 +104,9 @@ def after_project(score: float, setup: dict) -> None:
 
 def due() -> bool:
     now = state()
+    if not STATE.exists():   # brand new: look for upgrades in a week, not straight after the first project
+        config.write_json(STATE, {**now, "last_look": time.time(), "claude": version()})
+        return False
     return time.time() - now["last_look"] > EVERY or now.get("claude") != version()
 
 
@@ -119,7 +122,7 @@ def upgrade(log=print) -> str:
     folder = config.HOME / "lab" / time.strftime("%Y%m%d-%H%M%S")
     folder.mkdir(parents=True)
     meter, setup = Meter("upgrades"), config.setup()
-    team = Team(meter, setup, log, folder / "sessions")
+    team = Team(meter, setup, lambda text, level="info": log(text), folder / "sessions")
     now = state()
     now.update(last_look=time.time(), claude=version())
     config.write_json(STATE, now)

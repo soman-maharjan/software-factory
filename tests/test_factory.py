@@ -1,10 +1,10 @@
-import json, os, subprocess, sys, tempfile, threading, time, unittest
+import json, os, sys, tempfile, threading, time, unittest, urllib.error, urllib.request
 from pathlib import Path
 from unittest import mock
 
 os.environ["FACTORY_HOME"] = tempfile.mkdtemp(prefix="factory-test-")
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from factory import claude, config, lab, memory, shop
+from factory import claude, config, dashboard, lab, memory, shop
 from factory.line import Line
 from factory.meter import LimitReached, Meter
 
@@ -134,12 +134,12 @@ class Shop(unittest.TestCase):
 class Sessions(unittest.TestCase):
     def fake(self, body):
         folder = Path(tempfile.mkdtemp()); tool = folder / "claude"
-        tool.write_text(f"#!{sys.executable}\nimport sys, json, time, os\nsys.stdin.read()\nargs = sys.argv\n{body}\n"); tool.chmod(0o755)
+        tool.write_text(f"#!{sys.executable}\nimport sys, json, time, os\nfirst = sys.stdin.readline()\nargs = sys.argv\n{body}\n"); tool.chmod(0o755)
         return mock.patch.dict(os.environ, {"PATH": f"{folder}:{os.environ['PATH']}", "MARK": str(folder / "mark")}), folder
 
     def team(self, folder):
         (config.HOME / "usage.json").unlink(missing_ok=True)
-        return claude.Team(Meter(run="t"), config.setup(), lambda t: None, folder / "s")
+        return claude.Team(Meter(run="t"), config.setup(), lambda *a: None, folder / "s")
 
     def test_silent_session_is_resumed(self):
         patch, folder = self.fake(f"""
@@ -159,6 +159,60 @@ print(json.dumps({{'type': 'result', 'result': 'resumed' if '--resume' in args a
         with patch:
             tools = self.team(folder).ask("critic", "x", folder / "w", browse=["http://localhost:1"]).text
         self.assertNotIn("Bash", tools); self.assertNotIn("Edit", tools)
+
+    def test_owner_reaches_a_working_session(self):
+        patch, folder = self.fake("""
+print(json.dumps({'type': 'system', 'session_id': 's'}), flush=True)
+heard = json.loads(sys.stdin.readline())['message']['content'][0]['text']
+print(json.dumps({'type': 'result', 'result': heard}), flush=True)""")
+        team = self.team(folder)
+        def speak():
+            while not team.board.working(): time.sleep(.05)
+            team.board.working()[0].say("make it blue")
+        with patch:
+            threading.Thread(target=speak).start()
+            self.assertEqual(team.ask("lead", "x", folder / "w").text, "make it blue")
+        self.assertEqual(team.board.working(), [])
+
+
+class Dashboard(unittest.TestCase):
+    def setUp(self):
+        self.run_folder = dashboard.RUNS / "r1"
+        out = Path(tempfile.mkdtemp())
+        config.write_json(self.run_folder / "run.json", {"id": "r1", "request": "x", "out": str(out), "status": "building"})
+        self.server = dashboard.make_server(0)
+        self.port = self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def tearDown(self):
+        self.server.shutdown(); self.server.server_close()
+
+    def ask(self, path, headers=None, data=None):
+        request = urllib.request.Request(f"http://127.0.0.1:{self.port}{path}", data=data, headers=headers or {})
+        try:
+            with urllib.request.urlopen(request) as answer: return answer.status, answer.read().decode()
+        except urllib.error.HTTPError as error:
+            with error: return error.code, ""
+
+    def test_shows_the_project(self):
+        code, text = self.ask("/state?run=r1")
+        self.assertEqual(code, 200); self.assertIn("paused", json.loads(text)["problems"][0])
+
+    def test_other_pages_cannot_give_orders(self):
+        body = json.dumps({"run": "r1", "text": "delete it"}).encode()
+        self.assertEqual(self.ask("/say", data=body)[0], 403)
+        key = self.ask("/")[1].split("KEY='")[1].split("'")[0]
+        self.assertEqual(self.ask("/say", {"X-Factory-Key": key, "Origin": "http://localhost:3000"}, body)[0], 403)
+        self.assertEqual(self.ask("/state?run=r1", {"Host": "evil.example"})[0], 403)
+        self.assertFalse((self.run_folder / "messages").exists())
+        with mock.patch.object(dashboard, "go_on") as go:
+            self.assertEqual(self.ask("/say", {"X-Factory-Key": key}, body)[0], 200)
+        go.assert_called_once(); self.assertEqual(len(list((self.run_folder / "messages").glob("*.json"))), 1)
+
+    def test_only_pictures_can_be_read(self):
+        for file in ("/etc/passwd", str(self.run_folder / "run.json"), str(self.run_folder / "shots/../run.json")):
+            self.assertEqual(self.ask("/shot?run=r1&file=" + file)[0], 404)
+        self.assertEqual(self.ask("/state?run=../r1")[0], 404)
 
 
 if __name__ == "__main__":

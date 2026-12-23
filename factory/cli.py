@@ -10,10 +10,11 @@ import signal
 import subprocess
 import sys
 import time
+import urllib.request
 import webbrowser
 from pathlib import Path
 
-from . import config, lab, memory, shop
+from . import config, dashboard, lab, memory, shop
 from .claude import SessionFailed, Team
 from .meter import LimitReached, Meter
 
@@ -56,12 +57,30 @@ def find(run: str | None) -> Path:
     return match[-1]
 
 
-def alive(folder: Path) -> bool:
-    try:
-        os.kill(int((folder / "pid").read_text()), 0)
-        return True
-    except (OSError, ValueError):
-        return False
+def show(run: str = "", quiet: bool = False) -> str:
+    """Start the dashboard if it is not running yet, and open it."""
+    url = f"http://localhost:{dashboard.PORT}"
+
+    def up() -> bool:
+        try:
+            return b"factory" in urllib.request.urlopen(url + "/ping", timeout=2).read()
+        except OSError:
+            return False
+
+    if not up():
+        subprocess.Popen([sys.executable, "-m", "factory", "_dashboard"], cwd=Path.home(), start_new_session=True,
+                         env={**os.environ, "PYTHONPATH": str(config.REPO)}, stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        for _ in range(50):
+            if up():
+                break
+            time.sleep(0.1)
+        else:
+            return f"The dashboard could not start. Another program may be using port {dashboard.PORT}."
+    page = f"{url}/#{run}" if run else url
+    if not quiet:
+        webbrowser.open(page)
+    return f"Watch it and talk to the team: {page}"
 
 
 def build(args) -> int:
@@ -80,12 +99,13 @@ def build(args) -> int:
         raise SystemExit(f"{out} already has files in it. Choose another folder with --out.")
     config.write_json(RUNS / name / "run.json", {"id": name, "request": request, "out": str(out), "kind": args.kind,
                                                  "setup": config.setup(), "status": "waiting", "asked": time.time()})
+    print(show(name, args.quiet))
     return keep_going(RUNS / name)
 
 
 def keep_going(folder: Path) -> int:
     """Run the build line in its own process, and start it again from the last save if it crashes."""
-    if alive(folder):
+    if dashboard.alive(folder):
         raise SystemExit("This project is already being built.")
     (folder / "pid").write_text(str(os.getpid()))
     awake = subprocess.Popen(["caffeinate", "-i", "-w", str(os.getpid())]) if shutil.which("caffeinate") else None
@@ -156,7 +176,7 @@ def work(folder: Path) -> int:
 def status(_) -> int:
     for folder in sorted(p.parent for p in RUNS.glob("*/run.json"))[-10:]:
         info = config.read_json(folder / "run.json", {})
-        now = "building" if alive(folder) else ("paused" if info["status"] in ("building", "waiting") else info["status"])
+        now = "building" if dashboard.alive(folder) else ("paused" if info["status"] in ("building", "waiting") else info["status"])
         log = folder / "log.txt"
         last = log.read_text().strip().split("\n")[-1] if log.exists() else ""
         print(f"{folder.name}\n  {now}. {last}\n  {info['out']}")
@@ -217,7 +237,7 @@ def taste(args) -> int:
         if not folder.is_dir():
             raise SystemExit(f"{folder} is not a folder")
     feeling = "dislikes" if args.disliked else "likes"
-    team = Team(Meter(), config.setup(), print, config.HOME / "taste-sessions")
+    team = Team(Meter(), config.setup(), lambda text, level="info": print(text), config.HOME / "taste-sessions")
     answer = team.ask("designer", f"""The owner {feeling} these projects: {', '.join(map(str, folders))}
 Study how they look, feel, move, read and behave: styles, screens, pictures, words, game feel. You may only read.
 Write at most 12 short, specific notes on what this says about the owner's taste, each useful for a different product, with the
@@ -239,13 +259,19 @@ def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     if argv[:1] == ["_work"]:
         return work(Path(argv[1]))
+    if argv[:1] == ["_dashboard"]:
+        return dashboard.main()
     parser = argparse.ArgumentParser(prog="factory", description="One request in, a finished game, app, website or tool out.")
     commands = parser.add_subparsers(dest="command", required=True)
     p = commands.add_parser("build", help="make something")
     p.add_argument("request", nargs="+", help="what to make, a .md or .txt file, or - to read it from input")
     p.add_argument("--out", help="folder for the result")
     p.add_argument("--kind", choices=config.KINDS, help="decided for you if left out")
+    p.add_argument("--quiet", action="store_true", help="do not open the dashboard in the browser")
     p.set_defaults(go=build)
+    p = commands.add_parser("dashboard", help="watch the work live and talk to the team")
+    p.add_argument("--quiet", action="store_true", help="only print the address")
+    p.set_defaults(go=lambda a: (print(show("", a.quiet)), 0)[1])
     p = commands.add_parser("resume", help="go on with a project that was paused or stopped")
     p.add_argument("project", nargs="?")
     p.set_defaults(go=lambda a: (ready(), keep_going(find(a.project)))[1])

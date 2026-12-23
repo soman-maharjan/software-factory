@@ -1,7 +1,7 @@
 # Software Factory
 
 One request in, a finished game, app, website or tool out. A team of Claude Code sessions plans it, builds it, uses it
-like a customer, and fixes what is wrong. It asks you nothing on the way.
+like a customer, and fixes what is wrong. It never waits for you, but you can watch it live and change its course at any time.
 
 **Status: first version, still being tested.** The first full build from one request has not finished yet.
 
@@ -24,6 +24,7 @@ It runs on your Claude plan only: no API keys and no paid extras. The first run 
 | Command | What it does |
 |---|---|
 | `./factory.sh build "..."` | Makes something. `--out` picks the folder |
+| `./factory.sh dashboard` | Opens the live dashboard (`build` opens it by itself) |
 | `./factory.sh status` | Shows projects and AI use |
 | `./factory.sh open` | Starts the last product and opens it |
 | `./factory.sh resume` | Goes on with a paused project |
@@ -35,13 +36,27 @@ It runs on your Claude plan only: no API keys and no paid extras. The first run 
 ## How it works
 
 1. **Plan.** The lead decides everything. Someone else writes user checks that the builders never see.
-2. **Prove.** Three small versions are made. A critic uses each one, and the best is kept.
+2. **Design.** Three quick mockups are drawn. You can pick one on the dashboard, or a critic does. Only that one is built. A game
+   also gets a tiny playable test first, because a picture cannot show whether it is fun.
 3. **Build.** The lead makes a shared base. Then up to 6 builders work side by side, each owning separate files.
 4. **Critique.** A fresh Claude uses the product in a real browser and never sees the code. What it finds is fixed, and only
    the fix is looked at again.
 5. **Finish.** One full check: every test, the hidden user checks and an attempt to break in.
 
 The picture version is in [docs/architecture.html](docs/architecture.html).
+
+## Watch it and steer it
+
+The dashboard opens when a build starts, at `http://localhost:4747`. It shows who is working on what, the designs, the latest
+pictures, what changed, the problems found and fixed, anything that needs a look, and AI use. You can also:
+
+- **Talk to the team.** Your message goes straight to everyone who is making something, and into every later step. You get an
+  answer there. If something already built has to change, it goes to the front of the fix list.
+- **Try the version so far**, in a copy that does not disturb the work.
+- **Pick a design, pause and continue.**
+- **Ask for changes after it is finished.** The team starts again on just that.
+
+If you say nothing, it decides by itself. The dashboard works only on your computer, and only its own page can give orders.
 
 **It improves itself.** About once a week, or when Claude Code changes, it looks for a better way of working and races it
 against today's way five times. It switches only on a clear win, tells you, and switches back if your projects get worse. It

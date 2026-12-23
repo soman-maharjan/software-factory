@@ -5,13 +5,14 @@ import json
 import random
 import re
 import shutil
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from pathlib import Path
 
 from . import config, memory, shop
-from .claude import SessionFailed, Team
+from .claude import SessionFailed, Skipped, Team
 from .meter import LimitReached, Meter
 
 
@@ -41,6 +42,9 @@ DONE = obj(done=TEXT, needs=many(TEXT), not_working=many(TEXT))
 LESSONS = obj(lessons=many(obj(text=TEXT, only_this_kind=YES), 0, 3),
               used=many(obj(id=TEXT, verdict={"enum": ["helped", "hurt", "no difference"]})))
 
+HEARD = obj(reply=TEXT, promises=many(TEXT, 3, 40), look=TEXT, to_change=many(obj(title=TEXT, where=TEXT, expected=TEXT)))
+MAKERS = ("lead", "builder", "designer")
+
 CONTRACT = """Keep a file `factory.json` at the top of the project with these commands, each run from the top folder in the sandbox:
 {"setup": installs everything, "check": quick checks (types, lint, and fast tests; under a minute), "full": every test and
 the production build, "start": serves the PRODUCTION build in the foreground on $PORT, or null when it is not a served
@@ -59,12 +63,18 @@ class Line:
         self.team = Team(Meter(purpose, self.info["id"]), self.setup, self.log, folder / "sessions")
         self.db: shop.Database | None = None
         self.env: dict = {}
+        self.issue_lock = threading.RLock()
+        self.ears: threading.Thread | None = None
+        self.closing = threading.Event()
+        self.gallery = 0
 
     def _logger(self, show):
-        def log(text: str) -> None:
+        def log(text: str, level: str = "info") -> None:
             line = f"{time.strftime('%H:%M')}  {text}"
             with open(self.folder / "log.txt", "a") as out:
                 out.write(line + "\n")
+            with open(self.folder / "log.jsonl", "a") as out:
+                out.write(json.dumps({"at": time.time(), "text": text, "level": level}) + "\n")
             show(line)
         return log
 
@@ -76,6 +86,76 @@ class Line:
         answer = work()
         config.write_json(file, {"answer": answer})
         return answer
+
+    # ---- listening to the owner ----
+
+    def _messages(self) -> list[dict]:
+        """What the owner said so far. Each message is a file of its own, so nothing is lost when both sides write."""
+        found = [config.read_json(f, {}) for f in sorted((self.folder / "messages").glob("*.json"))]
+        return [m for m in found if m.get("text")]
+
+    def _answer(self, message: dict, **facts) -> None:
+        message.update(facts)
+        config.write_json(self.folder / "messages" / f"{message['id']}.json", message)
+
+    def _listen(self) -> None:
+        while not self.closing.wait(1.5):
+            try:
+                self._pick_early()
+                for message in self._messages():
+                    if message["state"] in ("sent", "reading") and hasattr(self, "plan"):
+                        self._hear(message)
+            except KeyboardInterrupt:
+                return
+            except Exception as problem:   # listening must never stop the building
+                self.log(f"A message could not be handled yet: {str(problem)[:200]}", "warn")
+                self.closing.wait(20)
+
+    def _pick_early(self) -> None:
+        """The owner chose a version: stop making the others."""
+        pick = config.read_json(self.folder / "pick.json", {}).get("winner")
+        if pick and not (self.folder / "steps/choice.json").exists() and (self.folder / f"steps/version-{pick}.json").exists():
+            for card in self.team.board.working():
+                if card.label.startswith(("design ", "choose design")) and card.label != f"design {pick}" and not card.skipped:
+                    card.skipped = True
+                    self.team.end(card)
+
+    def _hear(self, message: dict) -> None:
+        if message["state"] == "sent":
+            told = [c.label for c in self.team.board.working() if c.role in (*MAKERS, "critic") and c.say(
+                f"The owner just said this about the product: <owner>{message['text']}</owner>\n"
+                "Follow it now wherever it concerns your task. It overrides anything earlier. Then finish your task.")]
+            self._answer(message, state="reading", told=told)
+            self.log("You said: " + message["text"][:200])
+        heard = self.team.ask("lead", f"""{self.brief()}
+While the team is building, the owner said:
+<owner>{message['text']}</owner>
+What is happening now: {self.info.get('stage', 'planning')}. {'A working product exists already.' if self._built() else 'Nothing final is built yet.'}
+
+- reply: answer the owner in one to three plain sentences: what the team will do about it, or the answer to their question.
+  Promise only what this product can do, and say so honestly if something cannot be done.
+- promises: the full list of what the product must do from now on. Copy every promise that still holds word for word, and
+  change, add or drop only what the owner's words call for. For a plain question, copy the list unchanged.
+- look: the look and feel from now on, changed only if they asked.
+- to_change: what must change in the product as it is now, one item for each thing. Empty for a question{'' if self._built() else ', and empty now because nothing final is built yet'}.""",
+                              self.folder / "desk", schema=HEARD, label="listening to you").data
+        config.write_json(self.folder / "plan-now.json", {"promises": heard["promises"], "look": heard["look"]})
+        self.plan.update(promises=heard["promises"], look=heard["look"])
+        if self._built():
+            self._add_issues([{"title": c["title"], "severity": "major", "where": c["where"], "steps": "Use the product there",
+                               "expected": c["expected"], "actual": f"The owner asked for this: {message['text']}"}
+                              for c in heard["to_change"]], f"owner-{message['id']}")
+        self._answer(message, state="done", reply=heard["reply"], changes=[c["title"] for c in heard["to_change"]])
+
+    def _built(self) -> bool:
+        return (self.folder / "steps/base.json").exists()
+
+    def _said(self) -> str:
+        said = "\n".join(f"- {m['text']}" for m in self._messages())
+        return f"\nTHE OWNER SAID SINCE THEN (later words win over everything above):\n<owner>\n{said}\n</owner>\n" if said else ""
+
+    def _stage(self, name: str) -> None:
+        self._note(stage=name)
 
     # ---- what every member of the team is told ----
 
@@ -98,7 +178,7 @@ THE OWNER'S TASTE:
 
 LESSONS FROM EARLIER PROJECTS:
 {lessons}
-"""
+{self._said()}"""
 
     def guides(self) -> str:
         return (config.REPO / "guides/design.md").read_text() + "\n" + \
@@ -116,38 +196,70 @@ What it promises:
 {chr(10).join('- ' + p for p in plan['promises'])}
 The owner's taste:
 {memory.taste() or 'Not known. Judge it as a demanding person with good taste would.'}
-"""
+{self._said()}"""
 
     # ---- the stages ----
 
     def work(self) -> dict:
         began = self.info.setdefault("began", time.time())
+        change = "ended" in self.info   # a finished product, and the owner wants something different
         self._note(status="building")
         gaps: list[str] = []
+        self.ears = threading.Thread(target=self._listen, daemon=True)
+        self.ears.start()
         try:
+            self._stage("Plan")
             self._plan()
-            self._prove()
-            self._base()
-            self._build()
-            self._polish()
-            gaps = self._finish()
+            if not change:
+                self._stage("Prove")
+                self._prove()
+                self._stage("Build")
+                self._base()
+                self._build()
+                self._stage("Critique")
+                self._polish()
+                self._stage("Finish")
+                gaps = self._finish()
+            gaps = self._last_words(gaps, change)
         except LimitReached as stop:
-            self.log(f"{stop.why}. Stopping here with the best version.")
+            self.log(f"{stop.why}. Stopping here with the best version.", "warn")
             if not (self.folder / "best.json").exists():
                 self._note(status="stopped", why=stop.why)
                 raise
             gaps = [f"It stopped early: {stop.why}."] + [i["title"] for i in self._open_issues()]
             self._use_best()
         finally:
+            self.closing.set()
             if self.db:
                 self.db.stop()
-        self._learn()
+        if not change:
+            self._learn()
         score = config.read_json(self.folder / "best.json", {}).get("score", 0)
         self._report(gaps, score, time.time() - began)
-        self._note(status="done", score=score, gaps=gaps, ended=time.time())
+        self._note(status="done", stage="Done", score=score, gaps=gaps, ended=time.time())
         self._tidy()
         self.log(f"Finished: {self.out}" + (f" ({len(gaps)} known gaps, see REPORT.md)" if gaps else ""))
         return self.info
+
+    def _last_words(self, gaps: list[str], change: bool) -> list[str]:
+        """Before handing over, do everything the owner asked for that is not done yet."""
+        turn = 0
+        while True:
+            while any(m["state"] in ("sent", "reading") for m in self._messages()) and self.ears.is_alive():
+                time.sleep(1)
+            waiting = [i for i in self._open_issues() if i["source"].startswith("owner")]
+            if not waiting:
+                break
+            turn += 1
+            self._stage("Changing what you asked for")
+            self._fix(f"owner-{time.strftime('%H%M%S')}")
+        if turn or change:
+            self._stage("Finish")
+            passed = self._mend("your changes", full=True)
+            shop.save(self.out, "Passes the full check" if passed else "After your changes")
+            gaps = [g for g in gaps if g != "The full check does not pass."] + ([] if passed else ["The full check does not pass."])
+            gaps += [i["title"] for i in self._issues() if i["source"].startswith("owner") and i["state"] == "left"]
+        return gaps
 
     def _note(self, **facts) -> None:
         self.info.update(facts)
@@ -172,9 +284,10 @@ The owner's taste:
   what a person would be surprised to find missing. Nothing about code.
 - look: one clear visual direction taken from the subject.
 - riskiest: the one thing that decides whether this is good.
-- versions: three really different ways to do the riskiest part, not three colour schemes.""",
+- versions: three really different designs of the main screen: another layout, look and way of using it, not three colour schemes.""",
                                  self.folder / "desk", schema=PLAN, label="plan").data
         self.plan = self.step("plan", think)
+        self.plan.update(config.read_json(self.folder / "plan-now.json", {}))
         if self.info.get("size"):
             self.plan["size"] = self.info["size"]
         self.kit = json.loads((config.REPO / "kits/kits.json").read_text())[self.plan["kind"]]
@@ -195,88 +308,90 @@ later. passes_when must be something anyone could see. Check only what was asked
                              label="hidden checks").data["checks"]
 
     def _prove(self) -> None:
+        """Three quick mockups, one choice. Only the chosen design is ever built."""
         count = max(1, min(3, self.setup["versions_to_prove"]))
         letters = "ABC"[:count]
 
-        def make(letter: str):
+        def draw(letter: str):
             idea = self.plan["versions"]["ABC".index(letter)]
             place = self.folder / "versions" / letter
-            shop.start_history(place)
-            shop.save(place, "Start")
-            self.log(f"Version {letter}: {idea['title']}")
+            self.log(f"Drawing design {letter}: {idea['title']}")
             self.team.ask("designer", f"""{self.brief()}
-{self.guides()}
+{(config.REPO / 'guides/design.md').read_text()}
 
-Build one small version that proves this idea: {idea['title']}. {idea['idea']}
-The riskiest part is: {self.plan['riskiest']}
-Make only the most important minute of the product, but make that minute real, working and as good looking as the final one.
-For an app, show the main screen working in the browser with sample data and no server; the real one comes later.
-{CONTRACT}
-In this small version `full` may equal `check`. Use the browser tool to look at your work and improve it at least twice.
-Finish by running `setup`, `check` and `start` exactly as written in factory.json.""", place, schema=DONE, write=True,
-                          shell=True, browse=[], label=f"version {letter}")
-            shop.save(place, f"Version {letter}")
-            return True
+Draw one quick mockup so the best design can be chosen before anything is built: {idea['title']}. {idea['idea']}
+Write one file, {place}/mockup.html, with its styles and any drawing inside it. No packages, no build, nothing from the internet.
+Show the most important screen at its most telling moment, filled with believable example content, as good looking as the final
+product. For a game that is the middle of play; for a command-line tool, a terminal showing a real use and its result.
+A little movement is welcome. Controls need not work.
+Be quick: write the file, look at it once at 1280 and once at 390 wide at http://localhost:{self.gallery}/{letter}/mockup.html
+(files cannot be opened directly), fix the weakest thing, and stop. Three minutes is enough.""",
+                          place, write=True, browse=[f"http://localhost:{self.gallery}"], label=f"design {letter}", hurry=4)
+            return (place / "mockup.html").is_file()
 
         def attempt(letter: str):
             try:
-                return self.step(f"version-{letter}", lambda: make(letter))
+                return self.step(f"version-{letter}", lambda: draw(letter))
+            except Skipped:
+                return False
             except SessionFailed as problem:
-                self.log(f"Version {letter} failed: {problem}")
+                self.log(f"Design {letter} failed: {problem}", "warn")
                 return False
 
         def choose():
-            made = [l for l, ok in zip(letters, self._together(attempt, letters)) if ok]
-            if not made:
-                raise RuntimeError("None of the small versions could be built")
-            if len(made) == 1:
-                return {"winner": made[0], "why": "the only one", "borrow": []}
-            return self._judge_versions(made)
+            folder = self.folder / "versions"
+            folder.mkdir(exist_ok=True)
+            with shop.serve(folder, "exec python3 -m http.server $PORT --bind 127.0.0.1") as url:
+                self.gallery = int(url.rsplit(":", 1)[1])
+                made = [l for l, ok in zip(letters, self._together(attempt, letters)) if ok]
+                if not made:
+                    raise RuntimeError("None of the designs could be drawn")
+                if self._picked() in made:
+                    return {"winner": self._picked(), "why": "the owner chose it", "borrow": []}
+                if len(made) == 1:
+                    return {"winner": made[0], "why": "the only one", "borrow": []}
+                order = made[:]
+                random.shuffle(order)   # so a place in the list gives no advantage
+                pages = "\n".join(f"{l}: {url}/{l}/mockup.html" for l in order)
+                self.log("Choosing the best design")
+                try:
+                    return self.team.ask("critic", self.people() + f"""
+Nothing is built yet. These are mockups of different designs for its main screen. Look at each at 1280 and 390 wide, then choose
+the one to build: the clearest, most fitting and most special, not the busiest. Two minutes is enough.
+{pages}
+borrow: good points of the others worth taking.""", self.folder / "desk/choose", schema=self._choice(made),
+                                         browse=[url], label="choose design", hurry=3).data
+                except Skipped:
+                    return {"winner": self._picked(), "why": "the owner chose it", "borrow": []}
 
         self.choice = self.step("choice", choose)
-        self.log(f"Best version: {self.choice['winner']}")
+        self.log(f"Building design {self.choice['winner']}: {self.choice['why'][:200]}")
 
-    def _judge_versions(self, made: list[str]) -> dict:
-        order = made[:]
-        random.shuffle(order)   # so a place in the list gives no advantage
-        places = {l: self.folder / "versions" / l for l in order}
-        if not self.kit["served"]:
-            uses = "\n".join(f"{l}: folder {places[l]}. {self._facts(places[l]).get('use')}" for l in order)
-            return self.team.ask("critic", self.people() + f"""
-These are small early versions of a tool. Try each one properly and choose the one to finish.
-{uses}
-Judge only by using them; do not read their code. borrow: good points of the others worth taking.""",
-                                 self.folder / "desk/choose", schema=self._choice(made), shell=True, write=True,
-                                 read=list(places.values()), label="choose version").data
-        with ThreadPoolExecutor(3) as pool:
-            shown = {}
-            stack = []
-            try:
-                for letter in order:
-                    facts = self._facts(places[letter])
-                    server = shop.serve(places[letter], facts["start"], facts.get("path") or "/", self.env)
-                    stack.append((letter, server, pool.submit(server.__enter__)))
-                for letter, _, future in stack:
-                    try:
-                        shown[letter] = future.result()
-                    except RuntimeError as problem:
-                        self.log(f"Version {letter} does not start: {str(problem)[-200:]}")
-                if not shown:
-                    raise RuntimeError("None of the small versions start")
-                if len(shown) == 1:
-                    return {"winner": next(iter(shown)), "why": "the only one that starts", "borrow": []}
-                pages = "\n".join(f"{l}: {u}{self._facts(places[l]).get('path') or '/'}" for l, u in shown.items())
-                return self.team.ask("critic", self.people() + f"""
-These are small early versions showing one key minute each. Use every one, look at desktop and phone size, and choose the
-one to finish. Choose the one with the best core, not the one with the most in it.
-{pages}
-{self.kit['critic']}
-borrow: good points of the others worth taking.""", self.folder / "desk/choose", schema=self._choice(list(shown)),
-                                     browse=list(shown.values()), label="choose version").data
-            finally:
-                for letter, server, future in stack:
-                    if not future.exception():
-                        server.__exit__(None, None, None)
+    def _picked(self) -> str:
+        return config.read_json(self.folder / "pick.json", {}).get("winner", "")
+
+    def _play_test(self) -> str:
+        """A picture cannot show whether a game is fun, so its core is built very small and played first."""
+        self.log("Making a tiny playable test of the chosen design")
+        self.team.ask("designer", f"""{self.brief()}
+{self.guides()}
+
+The chosen design is in docs/chosen-version/mockup.html. Build only its core action so someone can feel whether it is fun: one
+minute of real play in that look, no menus, no extra features. It will be kept and grown, so set the project up properly.
+{CONTRACT}
+Be quick. Play it once or twice with the browser tool, tune how it feels, and hand it over.""", self.out, schema=DONE,
+                      write=True, shell=True, browse=[], label="playable test", hurry=8)
+        shop.save(self.out, "Playable test")
+        snap = self._snapshot("play-test")
+        try:
+            return self._use("critic", self.people() + """
+This is a tiny test of the core action only; menus, levels and extras come later. Play it for a minute or two. Is the action itself
+fun, clear and fair? Say what to keep and the few changes that would make it feel much better.""", snap,
+                             obj(fun=WHOLE, keep=TEXT, change=TEXT), "play the test", hurry=3)["change"]
+        except RuntimeError as problem:
+            return f"It did not start: {str(problem)[-600:]}"
+        finally:
+            shutil.rmtree(snap, ignore_errors=True)
 
     @staticmethod
     def _choice(letters: list[str]) -> dict:
@@ -293,27 +408,24 @@ borrow: good points of the others worth taking.""", self.folder / "desk/choose",
                 if not (self.out / "AGENTS.md").exists():
                     shutil.copytree(config.REPO / "kits/app/starter", self.out, dirs_exist_ok=True)
                 self._fill_starter()
-                (self.out / "docs/chosen-version").mkdir(parents=True, exist_ok=True)
-                for name in shop.git(winner, "ls-files").split("\n"):
-                    if name and (winner / name).is_file() and "lock" not in name:
-                        target = self.out / "docs/chosen-version" / name
-                        target.parent.mkdir(parents=True, exist_ok=True)
-                        shutil.copy2(winner / name, target)
-            elif not (self.out / "factory.json").exists():
-                shop.copy_project(winner, self.out)
-                shutil.rmtree(self.out / ".git", ignore_errors=True)
             shop.start_history(self.out)
-            shop.save(self.out, "Chosen version")
+            chosen = self.out / "docs/chosen-version"
+            chosen.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(winner / "mockup.html", chosen / "mockup.html")
+            shop.save(self.out, "Chosen design")
+            played = self.step("play-test", self._play_test) if self.plan["kind"] == "game" else ""
             most = self.setup["builders"][self.plan["size"]]
             answer = self.team.ask("lead", f"""{self.brief()}
 {self.guides()}
 
-You lead the team. The team chose this small version to finish: {self.choice['why']}
+You lead the team. This design was chosen: {self.choice['why']}
 Good points to take from the others: {'; '.join(self.choice['borrow']) or 'none'}
-{'The production starter is in this folder. The chosen version is in docs/chosen-version: rebuild its look and behaviour properly in the starter, then delete that folder.' if self.kit['starter'] else 'It is in this folder.'}
+Its mockup is docs/chosen-version/mockup.html. Open it and make the real product look at least that good. Delete that folder when done.
+{'The production starter is in this folder. Build inside it.' if self.kit['starter'] else ''}
+{'A tiny playable test of the core is in this folder. Someone who played it said: ' + played if played else ''}
 
 First build the shared base yourself: structure, theme and shared pieces, data shapes, navigation, and one path through
-the product that really works. Replace anything in the small version that would not last.
+the product that really works. Replace anything from the test that would not last.
 {CONTRACT}
 `setup`, `check` and `start` must pass when you finish.
 {'factory.json is already right for this starter. Change it only if you must.' if self.kit['starter'] else ''}
@@ -393,7 +505,7 @@ Together the parts must keep every promise.""", self.out, schema=PARTS, write=Tr
                     return True
             if turn == 3:
                 break
-            self.log(f"Checks failed after {what}. Repairing ({turn + 1})")
+            self.log(f"Checks failed after {what}. Repairing ({turn + 1})", "warn")
             self.team.ask("lead", f"""{self.brief()}
 After {what}, the {'full' if full else 'quick'} check in factory.json fails:
 <output>
@@ -404,7 +516,7 @@ Find the real cause and fix it. Never weaken, skip or delete a check to make it 
 {CONTRACT}
 Run the failing command until it passes.""", self.out, schema=DONE, write=True, shell=True, label="repair")
             shop.save(self.out, f"Repair after {what}")
-        self.log(f"The checks still fail after {what}")
+        self.log(f"The checks still fail after {what}", "warn")
         return False
 
     def _build(self) -> None:
@@ -482,7 +594,7 @@ Run `setup` and `check` before you finish.""", self.out, schema=DONE, write=True
         try:
             found = self.step(f"early-{number}", look)
         except (SessionFailed, RuntimeError) as problem:
-            self.log(f"The early look did not work: {str(problem)[:200]}")
+            self.log(f"The early look did not work: {str(problem)[:200]}", "warn")
             return
         finally:
             shutil.rmtree(snap, ignore_errors=True)
@@ -504,14 +616,15 @@ Run `setup` and `check` before you finish.""", self.out, schema=DONE, write=True
         return (f"It is a tool in {folder}. How to run it: {facts.get('use')}\nUse it from your own folder. Do not read its code; "
                 "its help and README are fine.")
 
-    def _use(self, role: str, task: str, folder: Path, schema: dict, label: str, code: bool = False) -> dict:
+    def _use(self, role: str, task: str, folder: Path, schema: dict, label: str, code: bool = False,
+             hurry: float = 0) -> dict:
         """Let someone use the product. They see its code only when `code` is set (security)."""
         with self._served(folder) as url:
             desk = self.folder / "desk" / re.sub("[^a-z0-9]+", "-", label.lower())
             tool = not self.kit["served"]
             return self.team.ask(role, task + "\n\n" + self._where(folder, url), desk, schema=schema,
                                  shell=tool or code, write=tool or code, read=[folder] if tool or code else None,
-                                 browse=[url] if url else None, label=label).data
+                                 browse=[url] if url else None, label=label, hurry=hurry).data
 
     def _review(self, folder: Path, note: str = "") -> dict:
         return self._use("critic", self.people() + f"""
@@ -534,17 +647,19 @@ minor: small. Give steps anyone can repeat. Describe what you see, never the cod
         return [i for i in self._issues() if i["state"] == "open" and (not serious or i["severity"] != "minor")]
 
     def _add_issues(self, found: list[dict], source: str) -> None:
-        issues = self._issues()
-        if any(i["source"] == source for i in issues):
-            return
-        for item in found:
-            issues.append({**item, "id": f"I{len(issues) + 1}", "state": "open", "tries": 0, "source": source})
-        config.write_json(self.folder / "issues.json", issues)
+        with self.issue_lock:
+            issues = self._issues()
+            if any(i["source"] == source for i in issues):
+                return
+            for item in found:
+                issues.append({**item, "id": f"I{len(issues) + 1}", "state": "open", "tries": 0, "source": source})
+            config.write_json(self.folder / "issues.json", issues)
 
     def _fix(self, turn: str) -> None:
         """Fix the open issues, then look again only at what was fixed."""
         serious = self._open_issues()
         small = [i for i in self._open_issues(False) if i["severity"] == "minor"]
+        serious.sort(key=lambda i: not i["source"].startswith("owner"))   # what the owner asked for comes first
         batch = serious[:10] + small[:max(0, 8 - len(serious))]
         if not batch:
             return
@@ -564,16 +679,17 @@ Run `check` before you finish.""", self.out, schema=DONE, write=True, shell=True
         self._mend("fixing issues")
         shop.save(self.out, f"Fix: {batch[0]['title']}" + (f" and {len(batch) - 1} more" if len(batch) > 1 else ""))
         result = self._recheck(batch, turn)
-        issues = {i["id"]: i for i in self._issues()}
-        answers = {r["id"]: r for r in result["results"]}
-        for item in batch:
-            mine = issues[item["id"]]
-            mine["tries"] += 1
-            if answers.get(item["id"], {}).get("fixed"):
-                mine["state"] = "fixed"
-            elif mine["tries"] >= 4 or mine["severity"] == "minor":
-                mine["state"] = "left"
-        config.write_json(self.folder / "issues.json", list(issues.values()))
+        with self.issue_lock:
+            issues = {i["id"]: i for i in self._issues()}
+            answers = {r["id"]: r for r in result["results"]}
+            for item in batch:
+                mine = issues[item["id"]]
+                mine["tries"] += 1
+                if answers.get(item["id"], {}).get("fixed"):
+                    mine["state"] = "fixed"
+                elif mine["tries"] >= 4 or mine["severity"] == "minor":
+                    mine["state"] = "left"
+            config.write_json(self.folder / "issues.json", list(issues.values()))
         self._add_issues(result["new_issues"], f"recheck-{turn}")
 
     def _recheck(self, batch: list[dict], turn: str) -> dict:
@@ -636,7 +752,7 @@ listed above.""", snap, RECHECK, f"recheck {turn}", code=any(i["source"].startsw
             if good or now["stalled"] >= 3:
                 now["done"] = True
                 if not good:
-                    self.log("It has stopped getting better. Moving on with the best version.")
+                    self.log("It has stopped getting better. Moving on with the best version.", "warn")
                     self._use_best()
             else:
                 if not serious and not self._open_issues(False):   # nothing broken, just not good enough yet
@@ -703,7 +819,8 @@ listed above.""", snap, RECHECK, f"recheck {turn}", code=any(i["source"].startsw
 Be each of these people, one at a time, and try to reach their goal using only the product:
 {json.dumps(group, indent=1)}
 passed is true only if you reached it and saw what passes_when describes. seen: what happened, step by step, in plain words,
-without mentioning that this is a check.""", snap, HIDDEN_RESULT, f"people {turn}-{group[0]['id']}")["results"]
+without mentioning that this is a check.
+If the owner's later words changed what a person here expects, judge by the owner's words.""", snap, HIDDEN_RESULT, f"people {turn}-{group[0]['id']}")["results"]
         answers = {r["id"]: r for results in self._together(go, groups) for r in results}
         failed = []
         for check in checks:
