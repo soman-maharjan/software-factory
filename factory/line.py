@@ -99,7 +99,9 @@ class Line:
         config.write_json(self.folder / "messages" / f"{message['id']}.json", message)
 
     def _listen(self) -> None:
+        misses: dict[str, int] = {}
         while not self.closing.wait(1.5):
+            message = {}
             try:
                 self._pick_early()
                 for message in self._messages():
@@ -108,7 +110,11 @@ class Line:
             except KeyboardInterrupt:
                 return
             except Exception as problem:   # listening must never stop the building
+                name = message.get("id", "")
+                misses[name] = misses.get(name, 0) + 1
                 self.log(f"A message could not be handled yet: {str(problem)[:200]}", "warn")
+                if name and misses[name] >= 3:   # never hold up the finish for it
+                    self._answer(message, state="done", changes=[], reply="The team has your words and works by them, but no answer could be written.")
                 self.closing.wait(20)
 
     def _pick_early(self) -> None:

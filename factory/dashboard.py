@@ -17,7 +17,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urlparse
 
-from . import config, shop
+from . import config, shop, watch
 from .meter import Meter
 
 PORT = 4747
@@ -74,7 +74,7 @@ def problems(folder: Path, info: dict, live: list[dict], running: bool, log: lis
     for card in live:
         if running and not card["ended"] and time.time() - card["seen"] > 300:
             found.append(f"{card['label'].capitalize()} has been quiet for {int((time.time() - card['seen']) / 60)} minutes. "
-                         "It is restarted by itself after 20.")
+                         "It is restarted by itself if it stays silent.")
     since = info.get("began", 0)
     found += [e["text"] for e in log if e["level"] == "warn" and e["at"] > max(since, time.time() - 1800)][-3:]
     return found
@@ -287,6 +287,7 @@ def make_server(port: int = PORT) -> ThreadingHTTPServer:
 
 
 def main() -> int:
+    watch.marks = {"FACTORY_RUN": f"dashboard-{os.getpid()}"}
     server = make_server()
 
     def rest():
@@ -304,4 +305,5 @@ def main() -> int:
         pass
     finally:
         server.trial.end()
+        watch.sweep("FACTORY_RUN", f"dashboard-{os.getpid()}")
     return 0

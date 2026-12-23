@@ -1,10 +1,10 @@
-import json, os, sys, tempfile, threading, time, unittest, urllib.error, urllib.request
+import json, os, subprocess, sys, tempfile, threading, time, unittest, urllib.error, urllib.request
 from pathlib import Path
 from unittest import mock
 
 os.environ["FACTORY_HOME"] = tempfile.mkdtemp(prefix="factory-test-")
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from factory import claude, config, dashboard, lab, memory, shop
+from factory import claude, cli, config, dashboard, lab, memory, shop, watch
 from factory.line import Line
 from factory.meter import LimitReached, Meter
 
@@ -147,7 +147,7 @@ mark = {str(Path(tempfile.gettempdir()) / f'mark-{os.getpid()}')!r}
 if not os.path.exists(mark):
     open(mark, 'w').close(); print(json.dumps({{'type': 'system', 'session_id': 's1'}}), flush=True); time.sleep(60)
 print(json.dumps({{'type': 'result', 'result': 'resumed' if '--resume' in args and 's1' in args else 'fresh', 'session_id': 's1'}}))""")
-        with patch, mock.patch.object(claude, "IDLE_SECONDS", 1), mock.patch.object(claude.time, "sleep"):
+        with patch, mock.patch.object(claude, "TICK", .2), mock.patch.object(watch, "SILENT", 1), mock.patch.object(claude.time, "sleep"):
             self.assertEqual(self.team(folder).ask("lead", "x", folder / "w").text, "resumed")
 
     def test_secrets_stay_out(self):
@@ -173,6 +173,74 @@ print(json.dumps({'type': 'result', 'result': heard}), flush=True)""")
             threading.Thread(target=speak).start()
             self.assertEqual(team.ask("lead", "x", folder / "w").text, "make it blue")
         self.assertEqual(team.board.working(), [])
+
+
+    def test_does_not_wait_after_the_answer(self):
+        patch, folder = self.fake("""
+print(json.dumps({'type': 'result', 'result': 'done'}), flush=True)
+time.sleep(60)""")
+        began = time.time()
+        with patch, mock.patch.object(claude, "LAST_WORDS", .5):
+            self.assertEqual(self.team(folder).ask("lead", "x", folder / "w").text, "done")
+        self.assertLess(time.time() - began, 10)
+
+    def test_stuck_command_is_stopped_and_session_goes_on(self):
+        patch, folder = self.fake("""
+import subprocess
+print(json.dumps({'type': 'assistant', 'message': {'content': [{'type': 'tool_use', 'id': 't', 'name': 'Bash', 'input': {'command': 'x'}}]}}), flush=True)
+code = subprocess.run(['sleep', '60']).returncode
+told = json.loads(sys.stdin.readline())['message']['content'][0]['text']
+print(json.dumps({'type': 'result', 'result': f"{code} {'start-app' in told}"}), flush=True)""")
+        with patch, mock.patch.object(claude, "TICK", .2), mock.patch.object(watch, "STUCK", 1):
+            self.assertEqual(self.team(folder).ask("lead", "x", folder / "w").text, "-15 True")
+
+    def test_detached_server_is_stopped(self):
+        patch, folder = self.fake(f"""
+import subprocess
+p = subprocess.Popen([{sys.executable!r}, '-c', 'import time; time.sleep(60)'], start_new_session=True, stdout=subprocess.DEVNULL)
+print(json.dumps({{'type': 'result', 'result': str(p.pid)}}), flush=True)""")
+        with patch:
+            pid = int(self.team(folder).ask("lead", "x", folder / "w").text)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(pid, 0)
+
+
+class NothingRunsForever(unittest.TestCase):
+    def test_busy_is_not_stuck(self):
+        busy = subprocess.Popen([sys.executable, "-c", "while True: pass"])
+        idle = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        try:
+            time.sleep(.5)
+            one, two = watch.Effort(), watch.Effort()
+            for _ in range(4):
+                programs = watch.table(); time.sleep(.5)
+                quiet = one.quiet_for({busy.pid}, programs), two.quiet_for({idle.pid}, programs)
+            self.assertLess(quiet[0], 1); self.assertGreater(quiet[1], 1.4)
+        finally:
+            busy.kill(); idle.kill(); busy.wait(); idle.wait()
+
+    def test_frozen_control_room_is_restarted(self):
+        folder = Path(tempfile.mkdtemp())
+        class Child:
+            killed = False
+            def wait(self, seconds):
+                if self.killed: return -9
+                raise subprocess.TimeoutExpired("x", seconds)
+            def kill(self): self.killed = True
+        child = Child()
+        self.assertEqual(cli.attend(child, folder), 1)
+        self.assertTrue(child.killed); self.assertIn("froze", (folder / "log.txt").read_text())
+
+    def test_start_app_returns_and_stop_app_stops(self):
+        bin = Path(tempfile.mkdtemp()); watch.install(bin)
+        env = {**os.environ, "PATH": f"{bin}:{os.environ['PATH']}", "TMPDIR": str(bin)}
+        port = str(shop.free_port())
+        go = lambda *a: subprocess.run(a, env=env, capture_output=True, text=True, timeout=20)
+        up = go("start-app", port, sys.executable, "-m", "http.server", "$PORT", "--bind", "127.0.0.1")
+        self.assertEqual(up.returncode, 0, up.stdout)
+        go("stop-app", port)
+        self.assertNotEqual(go("curl", "-s", "-m", "2", f"http://127.0.0.1:{port}/").returncode, 0)
+        self.assertEqual(go("start-app", port, "exit 3").returncode, 1)
 
 
 class Dashboard(unittest.TestCase):

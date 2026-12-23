@@ -16,7 +16,7 @@ import urllib.request
 from contextlib import contextmanager
 from pathlib import Path
 
-from . import config
+from . import config, watch
 from .claude import REGISTRIES, clean_env, kill_group
 
 GIT = ["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "commit.gpgsign=false",
@@ -25,7 +25,7 @@ IGNORE = "node_modules/\n.env\n.env.local\n.DS_Store\n.verify/\n.run/\n.next/\n.
 
 
 def git(folder: Path, *args: str, check: bool = True) -> str:
-    done = subprocess.run([*GIT, *args], cwd=folder, capture_output=True, text=True)
+    done = subprocess.run([*GIT, *args], cwd=folder, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=300)
     if check and done.returncode:
         raise RuntimeError(f"git {args[0]} failed: {done.stderr.strip()[-400:]}")
     return done.stdout
@@ -122,19 +122,35 @@ def sandboxed(folder: Path, command: str, extra_read: list[Path] | None = None) 
 def run(folder: Path, command: str, minutes: float, env: dict | None = None) -> tuple[bool, str]:
     """Run one project command. Returns whether it passed, and the end of its output."""
     wrapped, rules = sandboxed(folder, command)
+    job = secrets.token_hex(12)
     with tempfile.TemporaryFile("w+", errors="replace") as out:
-        process = subprocess.Popen(wrapped, cwd=folder, env=clean_env(env), stdin=subprocess.DEVNULL, stdout=out,
+        process = subprocess.Popen(wrapped, cwd=folder, env=clean_env({**(env or {}), "FACTORY_JOB": job}), stdin=subprocess.DEVNULL, stdout=out,
                                    stderr=subprocess.STDOUT, start_new_session=True)
         try:
-            code, note = process.wait(minutes * 60), ""
-        except subprocess.TimeoutExpired:
-            code, note = 1, f"\nSTOPPED: it was still running after {minutes:g} minutes."
+            code, note = _wait(process, minutes)
         finally:
             kill_group(process)
+            watch.sweep("FACTORY_JOB", job)
             rules.unlink(missing_ok=True)
         out.seek(0)
         text = out.read()
     return code == 0, text[-7000:] + note
+
+
+def _wait(process: subprocess.Popen, minutes: float) -> tuple[int, str]:
+    """Wait for a command, but not for one that is stuck."""
+    end, effort = time.monotonic() + minutes * 60, watch.Effort()
+    while True:
+        watch.beat()
+        try:
+            return process.wait(max(0.1, min(10, end - time.monotonic()))), ""
+        except subprocess.TimeoutExpired:
+            pass
+        if time.monotonic() >= end:
+            return 1, f"\nSTOPPED: it was still running after {minutes:g} minutes."
+        programs = watch.table()
+        if effort.quiet_for({process.pid} | watch.below(process.pid, programs), programs) > watch.STUCK:
+            return 1, f"\nSTOPPED: it did nothing at all for {watch.STUCK / 60:g} minutes, so it was stuck."
 
 
 def check(folder: Path, command: str, minutes: float, env: dict | None = None) -> tuple[bool, str]:
@@ -166,14 +182,15 @@ def serve(folder: Path, command: str, path: str = "/", env: dict | None = None, 
     port = free_port(pair=True)
     url = f"http://localhost:{port}"
     wrapped, rules = sandboxed(folder, command)
-    log = folder / ".run-server.log"
+    log, job = folder / ".run-server.log", secrets.token_hex(12)
     with open(log, "w") as out:
-        process = subprocess.Popen(wrapped, cwd=folder, env=clean_env({"PORT": str(port), **(env or {})}),
+        process = subprocess.Popen(wrapped, cwd=folder, env=clean_env({"PORT": str(port), **(env or {}), "FACTORY_JOB": job}),
                                    stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
                                    start_new_session=True)
     try:
         end = time.time() + minutes * 60
         while True:
+            watch.beat()
             try:
                 urllib.request.urlopen(url + path, timeout=10)
                 break
@@ -188,6 +205,7 @@ def serve(folder: Path, command: str, path: str = "/", env: dict | None = None, 
         yield url
     finally:
         kill_group(process)
+        watch.sweep("FACTORY_JOB", job)
         rules.unlink(missing_ok=True)
         log.unlink(missing_ok=True)
 
@@ -222,7 +240,7 @@ class Database:
         if not self.running():
             subprocess.run([self.bin / "pg_ctl", "-D", data, "-w", "-l", self.folder / "log", "-o",
                             f"-p {info['port']} -c listen_addresses=127.0.0.1 -c unix_socket_directories='' -c max_connections=300",
-                            "start"], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
+                            "start"], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env, timeout=120)
         return {"DATABASE_URL": f"postgres://factory:{info['password']}@localhost:{info['port']}/app",
                 "PGHOST": "localhost", "PGPORT": str(info["port"]), "PGUSER": "factory", "PGPASSWORD": info["password"],
                 "PG_BIN": str(self.bin)}
@@ -233,4 +251,4 @@ class Database:
 
     def stop(self) -> None:
         if self.bin and (self.folder / "data").exists() and self.running():
-            subprocess.run([self.bin / "pg_ctl", "-D", self.folder / "data", "-m", "fast", "stop"], capture_output=True)
+            subprocess.run([self.bin / "pg_ctl", "-D", self.folder / "data", "-m", "fast", "-t", "30", "stop"], capture_output=True)

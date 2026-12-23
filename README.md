@@ -62,6 +62,16 @@ If you say nothing, it decides by itself. The dashboard works only on your compu
 against today's way five times. It switches only on a clear win, tells you, and switches back if your projects get worse. It
 cannot change its own tests, limits or safety rules.
 
+## Nothing runs forever
+
+- A command that does nothing for 3 minutes is stopped, and the Claude that ran it is told to try another way.
+- A Claude that goes silent for 6 minutes is restarted from where it was.
+- When a Claude has answered, the factory moves on within seconds. It never waits for what was left running.
+- Every program carries a hidden mark, so servers and helpers are stopped with the Claude that started them, even detached ones.
+- If the control room itself freezes, it is restarted from the last save.
+
+What was stopped or restarted shows on the dashboard under "Needs a look".
+
 ## Limits and safety
 
 - Sessions and the products they make run in a sandbox. They can write only in the project's folder and reach only package

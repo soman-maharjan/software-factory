@@ -14,7 +14,7 @@ import urllib.request
 import webbrowser
 from pathlib import Path
 
-from . import config, dashboard, lab, memory, shop
+from . import config, dashboard, lab, memory, shop, watch
 from .claude import SessionFailed, Team
 from .meter import LimitReached, Meter
 
@@ -103,6 +103,33 @@ def build(args) -> int:
     return keep_going(RUNS / name)
 
 
+def attend(child: subprocess.Popen, folder: Path) -> int:
+    """Wait for the build, but restart it if it freezes. Looks are counted, so a sleeping computer is not mistaken for that."""
+    pulse, last, missed = folder / "pulse", 0.0, 0
+    pulse.touch()
+    while True:
+        try:
+            return child.wait(30)
+        except subprocess.TimeoutExpired:
+            now = pulse.stat().st_mtime
+            missed, last = (missed + 1 if now == last else 0), now
+        if missed >= watch.FROZEN_TICKS:
+            with open(folder / "log.txt", "a") as out:
+                out.write(f"{time.strftime('%H:%M')}  The control room froze, so it is being restarted\n")
+            with open(folder / "log.jsonl", "a") as out:
+                out.write(json.dumps({"at": time.time(), "level": "warn", "text": "The control room froze, so it is being restarted"}) + "\n")
+            child.kill()
+            child.wait(30)
+            return 1
+
+
+def clean_up(folder: Path) -> None:
+    """Stop everything this project started, however it was started."""
+    watch.sweep("FACTORY_RUN", folder.name)
+    if (folder / "database").exists():
+        shop.Database(folder / "database").stop()
+
+
 def keep_going(folder: Path) -> int:
     """Run the build line in its own process, and start it again from the last save if it crashes."""
     if dashboard.alive(folder):
@@ -112,17 +139,17 @@ def keep_going(folder: Path) -> int:
     child: subprocess.Popen | None = None
 
     def end(*_):
-        if child and child.poll() is None:
-            child.terminate()
         raise KeyboardInterrupt
 
     signal.signal(signal.SIGTERM, end)
+    clean_up(folder)   # leftovers of an earlier crash
     crashes, before = 0, -1
     try:
         while True:
             child = subprocess.Popen([sys.executable, "-m", "factory", "_work", str(folder)],
                                      env={**os.environ, "PYTHONPATH": str(config.REPO), "PYTHONUNBUFFERED": "1"}, start_new_session=True)
-            code = child.wait()
+            code = attend(child, folder)
+            clean_up(folder)
             if code in (0, 3):
                 break
             steps = len(list((folder / "steps").glob("*.json")))
@@ -136,7 +163,11 @@ def keep_going(folder: Path) -> int:
     except KeyboardInterrupt:
         if child and child.poll() is None:
             child.terminate()
-            child.wait()
+            try:
+                child.wait(30)
+            except subprocess.TimeoutExpired:
+                child.kill()
+        clean_up(folder)
         print("\nPaused. To go on: factory resume")
         return 130
     finally:
@@ -150,6 +181,7 @@ def keep_going(folder: Path) -> int:
 
 def work(folder: Path) -> int:
     from .line import Line
+    watch.marks, watch.pulse = {"FACTORY_RUN": folder.name}, folder / "pulse"
     line = Line(folder)
 
     def end(*_):

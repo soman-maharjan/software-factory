@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import queue
+import secrets
 import shutil
 import signal
 import subprocess
@@ -13,11 +14,13 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import config
+from . import config, watch
 from .meter import LimitReached, Meter
 
 REGISTRIES = ["registry.npmjs.org", "pypi.org", "files.pythonhosted.org"]
-IDLE_SECONDS = 20 * 60
+TICK = 10          # how often a working session is looked at
+LAST_WORDS = 5    # after its answer, a session gets this long to close
+NUDGE_MINUTES = 45
 
 
 class SessionFailed(Exception):
@@ -45,7 +48,9 @@ def clean_env(extra: dict | None = None) -> dict:
     env.update(npm_config_cache=str(cache / "npm"), npm_config_store_dir=str(cache / "pnpm"),
                npm_config_audit="false", npm_config_fund="false", UV_CACHE_DIR=str(cache / "uv"),
                XDG_CACHE_HOME=str(cache / "xdg"), NEXT_TELEMETRY_DISABLED="1", CI="1",
-               BASH_DEFAULT_TIMEOUT_MS="300000", BASH_MAX_TIMEOUT_MS="900000")
+               BASH_DEFAULT_TIMEOUT_MS="180000", BASH_MAX_TIMEOUT_MS="600000",
+               CLAUDE_CODE_DISABLE_BACKGROUND_TASKS="1", MCP_TOOL_TIMEOUT="180000")
+    env.update(watch.marks)
     env.update(extra or {})
     return env
 
@@ -108,6 +113,9 @@ class Card:
         self.board, self.process, self.role, self.label = board, process, role, label
         self.began = self.seen = time.time()
         self.doing, self.files, self.skipped, self.ended, self.ok = "Getting started", [], False, None, None
+        self.tools: dict[str, tuple[str, float]] = {}   # what it is waiting for, and since when
+        self.since = self.began
+        self.last, self.same = "", 0
         self.lock = threading.Lock()
 
     def say(self, text: str) -> bool:
@@ -129,9 +137,22 @@ class Card:
 
     def note(self, event: dict) -> None:
         self.seen = time.time()
+        content = (event.get("message") or {}).get("content")
+        if event.get("type") == "user" and isinstance(content, list):
+            for part in content:
+                if part.get("type") == "tool_result":
+                    self.tools.pop(part.get("tool_use_id"), None)
         if event.get("type") == "assistant":
-            for part in event["message"]["content"]:
+            for part in content:
                 if part.get("type") == "tool_use":
+                    if not event.get("parent_tool_use_id"):
+                        self.tools[part["id"]] = (part["name"], time.monotonic())
+                    now = part["name"] + json.dumps(part.get("input"), sort_keys=True)
+                    self.same = self.same + 1 if now == self.last else 1
+                    self.last, self.since = now, time.time()
+                    if self.same % 5 == 0:
+                        self.say("You have now done exactly the same thing five times in a row. If you are waiting for something, "
+                                 "stop waiting: find out why it is not there, or go another way.")
                     self.doing = plainly(part["name"], part.get("input") or {})
                     if part["name"] in ("Edit", "Write"):
                         name = Path(str(part["input"].get("file_path", ""))).name
@@ -165,7 +186,7 @@ class Board:
             if not now and time.time() - self.saved < 1:
                 return
             self.saved = time.time()
-            config.write_json(self.file, [{k: getattr(c, k) for k in ("role", "label", "began", "seen", "doing", "files",
+            config.write_json(self.file, [{k: getattr(c, k) for k in ("role", "label", "began", "seen", "since", "doing", "files",
                                                                        "ended", "ok")} for c in self.cards])
 
 
@@ -177,6 +198,7 @@ class Team:
         self.stopping = threading.Event()
         self.live: set[subprocess.Popen] = set()
         self.board = Board(folder.parent / "live.json")
+        watch.install(config.TOOLS / "bin")
 
     def ask(self, role: str, task: str, cwd: Path, *, schema: dict | None = None, write: bool = False,
             shell: bool = False, read: list[Path] | None = None, browse: list[str] | None = None,
@@ -227,6 +249,7 @@ class Team:
                 self.log(f"{stop.why}. Waiting until {when}, then continuing.", "warn")
                 # Look again every few minutes: the user may raise the limit meanwhile.
                 while time.time() < stop.until + 30 and not self.stopping.is_set():
+                    watch.beat()
                     time.sleep(min(300, max(5, stop.until + 30 - time.time())))
                     try:
                         return self.meter.check()
@@ -250,6 +273,7 @@ class Team:
             mcp.write_text(json.dumps(browser_config(cwd, browse, phone) if browse is not None else {"mcpServers": {}}))
             extra = self.setup["extra"].get(role, "")
             command = ["claude", "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
+                       "--include-partial-messages",
                        "--model", self.setup["models"][role], "--effort", self.setup["effort"][role],
                        "--settings", str(conf), "--setting-sources", "", "--mcp-config", str(mcp),
                        "--strict-mcp-config", "--permission-mode", "dontAsk", "--tools", ",".join(tools)]
@@ -265,8 +289,9 @@ class Team:
         self.folder.mkdir(parents=True, exist_ok=True)
         name = "".join(c if c.isalnum() else "-" for c in (label or role).lower())[:50]
         record = self.folder / f"{time.strftime('%m%d-%H%M%S')}-{name}-{threading.get_ident() % 10000}.jsonl"
+        job = secrets.token_hex(12)
         with open(record, "w", buffering=1) as out:
-            process = subprocess.Popen(command, cwd=cwd, env=clean_env(), stdin=subprocess.PIPE,
+            process = subprocess.Popen(command, cwd=cwd, env=clean_env({"FACTORY_JOB": job}), stdin=subprocess.PIPE,
                                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                                        start_new_session=True)
             self.live.add(process)
@@ -274,26 +299,38 @@ class Team:
             lines: queue.Queue = queue.Queue()
 
             def pump():
-                for line in process.stdout:
-                    lines.put(line)
+                with process.stdout:
+                    for line in process.stdout:
+                        lines.put(line)
                 lines.put(None)
 
             threading.Thread(target=pump, daemon=True).start()
             result, tail = None, ""
             try:
                 card.say(prompt)
+                heard, effort = time.monotonic(), watch.Effort()
+                nudge = time.monotonic() + 60 * (hurry or NUDGE_MINUTES)
                 while True:
-                    if hurry and time.time() - card.began > hurry * 60:
-                        hurry = 0
-                        card.say("Time to wrap up. Finish what you are doing, make sure it works, and hand it over now.")
+                    watch.beat()
+                    if time.monotonic() > nudge and result is None:
+                        nudge += 60 * (hurry or NUDGE_MINUTES)
+                        card.say("Time to wrap up. Finish what you are doing, make sure it works, and hand it over now." if hurry else
+                                 "You have worked on this for a while. If you are waiting for something or going round in circles, stop "
+                                 "that and take another way. Otherwise carry on.")
                     try:
-                        line = lines.get(timeout=min(IDLE_SECONDS, 30) if hurry else IDLE_SECONDS)
+                        line = lines.get(timeout=TICK if result is None else min(TICK, LAST_WORDS))
                     except queue.Empty:
-                        if hurry and time.time() - card.seen < IDLE_SECONDS:
-                            continue
-                        raise SessionFailed(f"no sign of life for {IDLE_SECONDS // 60} minutes")
+                        quiet = time.monotonic() - heard
+                        if result is not None and quiet > LAST_WORDS:
+                            break   # the answer is in; whatever it left running is not worth waiting for
+                        self._look(card, label or role, quiet, effort)
+                        continue
                     if line is None:
                         break
+                    heard = time.monotonic()
+                    if line.startswith('{"type":"stream_event"'):   # thinking or writing: a sign of life, nothing more
+                        card.seen = time.time()
+                        continue
                     out.write(line)
                     try:
                         event = json.loads(line)
@@ -301,6 +338,7 @@ class Team:
                         tail = (tail + line)[-600:]
                         continue
                     card.note(event)
+                    effort.restart()
                     if event.get("session_id"):
                         self._local.session = event["session_id"]
                     if event.get("type") == "rate_limit_event":
@@ -313,8 +351,8 @@ class Team:
                 pass
             finally:
                 kill_group(process)
+                watch.sweep("FACTORY_JOB", job)   # servers and helpers that had detached themselves
                 card.close()
-                process.stdout.close()
                 self.live.discard(process)
                 self.board.leave(card, result is not None and not result.get("is_error"))
         if self.stopping.is_set():
@@ -335,6 +373,26 @@ class Team:
         if schema and data is None:
             raise SessionFailed("it gave no structured answer")
         return Answer(text, data, result.get("session_id", ""))
+
+    def _look(self, card: Card, name: str, quiet: float, effort: "watch.Effort") -> None:
+        """Nothing was heard for a moment. Is it working, or stuck?"""
+        waiting = list(card.tools.values())
+        if any(tool == "Bash" for tool, _ in waiting):
+            programs = watch.table()
+            commands = {p for p, (parent, _, text) in programs.items()
+                        if parent == card.process.pid and "playwright/mcp" not in text}
+            busy = commands | {c for p in commands for c in watch.below(p, programs)}
+            if commands and effort.quiet_for(busy, programs) > watch.STUCK:
+                self.log(f"{name}: a command did nothing for {watch.STUCK / 60:g} minutes, so it was stopped: {card.doing}", "warn")
+                card.say(f"The command that was running did nothing at all for {watch.STUCK / 60:g} minutes, so the factory stopped it. Do "
+                         "not run it the same way again. To start a server use start-app, which never waits.")
+                watch.end(busy)
+                effort.restart()
+            if commands:
+                return
+        limit = watch.TOOL_SILENT if waiting else watch.SILENT
+        if quiet > limit:
+            raise SessionFailed(f"no sign of life for {limit / 60:g} minutes")
 
     @staticmethod
     def end(card: Card) -> None:
@@ -357,5 +415,7 @@ def kill_group(process: subprocess.Popen) -> None:
             process.wait(patience)
         except subprocess.TimeoutExpired:
             continue
-    if process.poll() is None:
-        process.wait()
+    try:
+        process.wait(5)
+    except subprocess.TimeoutExpired:
+        pass   # the system itself is holding on to it; never wait for that
