@@ -1,0 +1,6 @@
+{
+  "game":    {"starter": false, "served": true,  "security": false, "critic": "Play it properly, several times. Lose, win, restart, pause, do nothing, and press the wrong keys. Judge how it feels and whether you want another go. Use browser_evaluate with window.__game.state() to follow fast action, but judge what you see."},
+  "app":     {"starter": true,  "served": true,  "security": true,  "critic": "Sign up as a new person and do the main job from start to finish. Then make mistakes: empty fields, long text, going back, refreshing half-way, sending twice. Make a second person and check they cannot see the first person's things."},
+  "website": {"starter": false, "served": true,  "security": true,  "critic": "Read it as someone who has never heard of it. Follow every link and button. Check it at 1280 and 390 wide, look at every section, and judge whether you would trust it."},
+  "tool":    {"starter": false, "served": false, "security": true,  "critic": "Give it real jobs with files you make yourself. Try the examples in its help, then odd input: empty, huge, missing, accents and spaces in names, and piping."}
+}

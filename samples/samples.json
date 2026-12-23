@@ -1,0 +1,8 @@
+[
+  {"id": "game", "request": "Make a one-button browser game about a lighthouse keeper who guides boats home by timing the beam. It gets harder, keeps the best score and can be restarted at once.",
+   "checks": ["One button or key is enough to play", "Boats react to the beam at the right moment", "It clearly gets harder within two minutes", "The best score is still there after reloading", "After losing, one press starts again"]},
+  {"id": "website", "request": "Make a one-page website for a small bakery that only opens at night and sells what is left at dawn for half price.",
+   "checks": ["It is clear within five seconds that the bakery opens at night", "The half-price dawn sale is explained", "It works at 390 pixels wide with no sideways scrolling", "Every link and button does something", "No invented reviews, awards or address"]},
+  {"id": "tool", "request": "Make a command that finds duplicate photos in a folder, shows how much space they waste, and can move the extra copies to a separate folder. It must never delete anything.",
+   "checks": ["Finds exact copies with different names", "Shows the wasted space", "Moves only the extra copies, and only when asked", "Never deletes or overwrites a file", "A missing folder gives a helpful message"]}
+]

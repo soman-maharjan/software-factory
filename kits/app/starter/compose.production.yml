@@ -1,0 +1,43 @@
+# Used by ./launch.sh on a server with Docker. Only the web app is reachable; put https in front of it.
+x-api: &api
+  image: ${PROJECT}-api:${VERSION}
+  build: { context: ., dockerfile: Dockerfile.api }
+  environment: &env
+    NODE_ENV: production
+    DATABASE_URL: postgres://app:${DB_PASSWORD}@db:5432/app
+    HOST: 0.0.0.0
+    API_PORT: "4000"
+    SESSION_SECRET: ${SESSION_SECRET}
+    COOKIE_SECURE: "true"
+    TRUST_PROXY: "1"
+    WEB_ORIGIN: ${WEB_ORIGIN}
+
+services:
+  db:
+    image: postgres:16
+    environment: { POSTGRES_USER: app, POSTGRES_DB: app, POSTGRES_PASSWORD: "${DB_PASSWORD}" }
+    volumes: ["data:/var/lib/postgresql/data"]
+    healthcheck: { test: ["CMD", "pg_isready", "-U", "app"], interval: 5s, retries: 20 }
+    restart: unless-stopped
+  migrate:
+    <<: *api
+    command: ["node", "--disable-warning=ExperimentalWarning", "src/db/migrate.ts"]
+    depends_on: { db: { condition: service_healthy } }
+    restart: "no"
+  api:
+    <<: *api
+    depends_on: { migrate: { condition: service_completed_successfully } }
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://localhost:4000/readyz').then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"]
+      interval: 5s
+      retries: 20
+    restart: unless-stopped
+  web:
+    image: ${PROJECT}-web:${VERSION}
+    build: { context: ., dockerfile: Dockerfile.web, args: { API_URL: "http://api:4000" } }
+    environment: { API_URL: "http://api:4000" }
+    ports: ["127.0.0.1:${LAUNCH_PORT:-3000}:3000"]
+    depends_on: { api: { condition: service_healthy } }
+    restart: unless-stopped
+volumes:
+  data:
