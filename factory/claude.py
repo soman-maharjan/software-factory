@@ -176,7 +176,7 @@ class Team:
         self.folder.mkdir(parents=True, exist_ok=True)
         name = "".join(c if c.isalnum() else "-" for c in (label or role).lower())[:50]
         record = self.folder / f"{time.strftime('%m%d-%H%M%S')}-{name}-{threading.get_ident() % 10000}.jsonl"
-        with open(record, "w") as out:
+        with open(record, "w", buffering=1) as out:
             process = subprocess.Popen(command, cwd=cwd, env=clean_env(), stdin=subprocess.PIPE,
                                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                                        start_new_session=True)

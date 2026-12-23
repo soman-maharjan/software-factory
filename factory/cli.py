@@ -101,7 +101,7 @@ def keep_going(folder: Path) -> int:
     try:
         while True:
             child = subprocess.Popen([sys.executable, "-m", "factory", "_work", str(folder)],
-                                     env={**os.environ, "PYTHONPATH": str(config.REPO)}, start_new_session=True)
+                                     env={**os.environ, "PYTHONPATH": str(config.REPO), "PYTHONUNBUFFERED": "1"}, start_new_session=True)
             code = child.wait()
             if code in (0, 3):
                 break

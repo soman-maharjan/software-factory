@@ -65,7 +65,7 @@ export default defineConfig(
     ignores: [
       '**/node_modules/**', '**/.next/**', '**/.next-e2e/**', '**/.next-release/**', '**/dist/**', '**/next-env.d.ts',
       'test-results/**', 'playwright-report/**', '.verify/**', '.run/**', 'apps/api/drizzle/**',
-      '.claude/**', '.pumori/**',
+      '.claude/**', '.pumori/**', 'scripts/load.mjs',
     ],
   },
   js.configs.recommended,

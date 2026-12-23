@@ -1,6 +1,71 @@
 # Software Factory
 
-One request in, a finished game, app, website or tool out. A team of Claude Code
-sessions plans it, builds it, uses it like a customer and fixes what is wrong.
+One request in, a finished game, app, website or tool out. A team of Claude Code sessions plans it, builds it, uses it
+like a customer, and fixes what is wrong. It asks you nothing on the way.
 
-**Status: being built.** The design is in [docs/architecture.html](docs/architecture.html).
+**Status: first version, still being tested.** The first full build from one request has not finished yet.
+
+```sh
+./factory.sh build "a typing game where storm clouds carry words"
+```
+
+## What you need
+
+- A Mac or Linux computer
+- [Claude Code](https://code.claude.com/docs), signed in with your Claude plan
+- Python 3.11 or newer, Node 22.18 or newer, and git
+- For apps with sign-in or stored data: PostgreSQL 16 (`brew install postgresql@16`)
+
+It runs on your Claude plan only: no API keys and no paid extras. The first run installs a browser and a sandbox into
+`~/.software-factory`.
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `./factory.sh build "..."` | Makes something. `--out` picks the folder |
+| `./factory.sh status` | Shows projects and AI use |
+| `./factory.sh open` | Starts the last product and opens it |
+| `./factory.sh resume` | Goes on with a paused project |
+| `./factory.sh limits --week 60` | Sets how much of your weekly plan it may use |
+| `./factory.sh taste ~/projects/one` | Teaches it your taste from a project you like (`--disliked` for one you don't) |
+| `./factory.sh feedback "too dark"` | Tells it what you think, for every project after |
+| `./factory.sh undo` | Takes back the last upgrade |
+
+## How it works
+
+1. **Plan.** The lead decides everything. Someone else writes user checks that the builders never see.
+2. **Prove.** Three small versions are made. A critic uses each one, and the best is kept.
+3. **Build.** The lead makes a shared base. Then up to 6 builders work side by side, each owning separate files.
+4. **Critique.** A fresh Claude uses the product in a real browser and never sees the code. What it finds is fixed, and only
+   the fix is looked at again.
+5. **Finish.** One full check: every test, the hidden user checks and an attempt to break in.
+
+The picture version is in [docs/architecture.html](docs/architecture.html).
+
+**It improves itself.** About once a week, or when Claude Code changes, it looks for a better way of working and races it
+against today's way five times. It switches only on a clear win, tells you, and switches back if your projects get worse. It
+cannot change its own tests, limits or safety rules.
+
+## Limits and safety
+
+- Sessions and the products they make run in a sandbox. They can write only in the project's folder and reach only package
+  registries. They cannot read the rest of your home folder, and your keys and tokens are not passed on.
+- Programs in the sandbox can reach other services on your own computer, such as a local database without a password.
+- The standard limits are 60% of your weekly plan, with 15% of that for upgrades, and half of the rest for one project.
+  There is no time limit. At a limit it waits for your plan to reset, or stops if you prefer.
+- Use is read from Claude Code's own figures. If you use Claude while it works, that counts as the factory's too.
+
+## Good to know
+
+- `REPORT.md` in every result lists what is missing. Read it.
+- Putting an app online needs your own server. `./launch.sh` in the app does it with Docker, and `./launch.sh undo` goes back.
+- Have an expert check anything that handles money, health or legal matters.
+
+## Tests
+
+```sh
+python3 -m unittest discover -s tests
+```
+
+MIT licensed. Parts from others are listed in [THIRD_PARTY.md](THIRD_PARTY.md).
