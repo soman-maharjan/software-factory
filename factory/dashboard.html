@@ -36,7 +36,7 @@ button:hover{background:#ffe48a}button:active{transform:translateY(2px)}button:d
 .bar{height:26px;border:3px solid var(--ink);margin:8px 0}.bar i{display:block;height:100%;background:var(--hot)}
 .try{display:flex;flex-wrap:wrap;gap:12px;align-items:center}.try a{font-weight:800;font-size:18px;color:inherit}pre{white-space:pre-wrap;background:var(--pale);padding:12px;width:100%;margin:0}
 summary{cursor:pointer;font-weight:800;min-height:44px;display:flex;align-items:center}
-@media(max-width:900px){.page{grid-template-columns:minmax(0,1fr)}.side{order:-1}.shots{grid-template-columns:1fr 1fr}.shots a:first-child{grid-column:span 2}.rail{font-size:13px}}
+@media(max-width:900px){.page{display:flex;flex-direction:column}.main,.side{display:contents}.wrong{order:-2}#teamBox,#designBox,#tryBox,.talk{order:-1}.shots{grid-template-columns:1fr 1fr}.shots a:first-child{grid-column:span 2}.rail{font-size:13px}}
 @media(prefers-reduced-motion:reduce){*{animation:none!important}}
 </style></head><body>
 <div class="top"><b>Software Factory</b><select id="runs" aria-label="Project"></select></div>
@@ -86,7 +86,7 @@ function draw(s){
  put('team',s.team.map(c=>[c.label,c.doing,c.files,ago(s.now-c.began)]),d=>d.length?d.map(([l,w,f,t])=>el('li',{},el('b',{},cap(l)),el('span',{},w),el('small',{},t+(f.length?` · changed ${f.slice(-3).join(', ')}`:'')))):el('p',{className:'soft'},'Running checks between two steps.'));
  $('designBox').hidden=!s.designs.length||s.stage==='Plan';
  $('designHead').textContent=s.chosen?'The chosen design':'Pick a design, or let the team choose';
- put('designs',[s.id,s.designs,s.chosen,s.running],()=>s.designs.filter(d=>!s.chosen||d.chosen).map(d=>{const f=el('div',{className:'frame'});if(d.ready){const i=el('iframe',{src:`/design?run=${s.id}&letter=${d.letter}`,title:d.title,tabIndex:-1});i.setAttribute('sandbox','allow-scripts');f.append(i);requestAnimationFrame(()=>{const k=f.clientWidth/1280;i.style.transform=`scale(${k})`;f.style.height=Math.round(853*k)+'px'})}else f.append(s.running?'Drawing it now':'Not drawn');
+ put('designs',[s.id,s.designs,s.chosen,s.running],()=>s.designs.filter(d=>!s.chosen||d.chosen).map(d=>{const f=el('div',{className:'frame'});if(d.ready){const i=el('iframe',{src:`/design?run=${s.id}&letter=${d.letter}`,title:d.title,tabIndex:-1});i.setAttribute('sandbox','allow-scripts');f.append(i);new ResizeObserver(()=>{const k=f.clientWidth/1280;i.style.transform=`scale(${k})`;f.style.height=Math.round(853*k)+f.offsetHeight-f.clientHeight+'px'}).observe(f)}else f.append(s.running?'Drawing it now':'Not drawn');
   return el('li',{className:d.chosen?'chosen':''},f,el('b',{},d.title),el('p',{},first(d.chosen&&s.chosen.why?cap(s.chosen.why):d.idea)),d.ready?el('div',{className:'try'},el('a',{href:`/design?run=${s.id}&letter=${d.letter}`,target:'_blank'},'See it big'),s.chosen?null:el('button',{on:()=>send('pick',{letter:d.letter})},'Build this one')):null)}));
  const mine=s.trial.run===s.id?s.trial:{state:'none'};$('tryBox').hidden=!s.can_try;
  put('try',[mine,s.running],()=>{const again=t=>el('button',{on:()=>send('try')},t);
