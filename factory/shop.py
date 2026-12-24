@@ -21,7 +21,9 @@ from .claude import REGISTRIES, clean_env, kill_group
 
 GIT = ["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "commit.gpgsign=false",
        "-c", "user.name=Software Factory", "-c", "user.email=factory@localhost"]
-IGNORE = "node_modules/\n.env\n.env.local\n.DS_Store\n.verify/\n.run/\n.next/\n.next-*/\nshots/\n.venv/\n__pycache__/\n.factory/\n*.log\n"
+IGNORE = "node_modules/\ndist/\n.env\n.env.local\n.DS_Store\n.verify/\n.run/\n.next/\n.next-*/\nshots/\n.venv/\n__pycache__/\n.factory/\n*.log\n"
+
+PNPM = {"npm_config_store_dir": str(config.HOME / "cache/pnpm")}   # only for apps: npm complains about it
 
 
 def git(folder: Path, *args: str, check: bool = True) -> str:

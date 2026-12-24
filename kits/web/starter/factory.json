@@ -1,0 +1,8 @@
+{
+  "setup": "npm ci",
+  "check": "npm run check",
+  "full": "npm run full",
+  "start": "npm run start",
+  "path": "/",
+  "use": null
+}

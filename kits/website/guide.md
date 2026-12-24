@@ -1,6 +1,7 @@
 # Website kit
 
-Build with Astro or Vite and TypeScript, as static files. Add a framework only if the page truly needs one.
+The project folder already has Vite, TypeScript, quick tests and lint set up and passing; build inside it, as static files. Add a
+framework only if the pages truly need one.
 
 - The first screen says what this is, who it is for and what to do next, in the subject's own words and pictures.
 - Write real, specific copy. Never invent facts, customers, quotes, prices or contact details. When a fact is needed and

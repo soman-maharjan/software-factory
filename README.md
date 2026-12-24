@@ -36,9 +36,10 @@ It runs on your Claude plan only: no API keys and no paid extras. The first run 
 ## How it works
 
 1. **Plan.** The lead decides everything. Someone else writes user checks that the builders never see.
-2. **Design.** Three quick mockups are drawn. You can pick one on the dashboard, or a critic does. Only that one is built. A game
-   also gets a tiny playable test first, because a picture cannot show whether it is fun.
-3. **Build.** The lead makes a shared base. Then up to 6 builders work side by side, each owning separate files.
+2. **Design.** Three quick mockups are drawn. You can pick one on the dashboard, or a critic does. Only that one is built.
+3. **Build.** Something small is built by one Claude in one go. For bigger projects the lead makes a shared base, then up to 6
+   builders work side by side, each owning separate files. A bigger game first gets a tiny playable test, because a picture cannot
+   show whether it is fun. Games, websites and apps start from a base that is already set up and tested.
 4. **Critique.** A fresh Claude uses the product in a real browser and never sees the code. What it finds is fixed, and only
    the fix is looked at again.
 5. **Finish.** One full check: every test, the hidden user checks and an attempt to break in.
@@ -68,7 +69,8 @@ cannot change its own tests, limits or safety rules.
 - A Claude that goes silent for 6 minutes is restarted from where it was.
 - When a Claude has answered, the factory moves on within seconds. It never waits for what was left running.
 - Every program carries a hidden mark, so servers and helpers are stopped with the Claude that started them, even detached ones.
-- If the control room itself freezes, it is restarted from the last save.
+- If the control room itself freezes or crashes, it is restarted from the last save, and it says why.
+- After a pause or a crash, each Claude goes on in the conversation it was having.
 
 What was stopped or restarted shows on the dashboard under "Needs a look".
 
@@ -92,5 +94,8 @@ What was stopped or restarted shows on the dashboard under "Needs a look".
 ```sh
 python3 -m unittest discover -s tests
 ```
+
+This includes a rehearsal: whole builds from request to report, with a stand-in for Claude but real installs, checks and servers.
+Add `REHEARSE_APP=1` to include an app with its database.
 
 MIT licensed. Parts from others are listed in [THIRD_PARTY.md](THIRD_PARTY.md).

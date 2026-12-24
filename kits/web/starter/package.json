@@ -1,0 +1,22 @@
+{
+  "name": "product",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "check": "tsc --noEmit && eslint . && vitest run",
+    "build": "vite build",
+    "full": "npm run check && npm run build",
+    "start": "npm run build && vite preview --host 127.0.0.1 --port $PORT --strictPort"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "eslint": "^10.17.0",
+    "globals": "^17.15.1",
+    "typescript": "^6.0.3",
+    "typescript-eslint": "^8.77.0",
+    "vite": "^8.4.5",
+    "vitest": "^4.1.12"
+  }
+}

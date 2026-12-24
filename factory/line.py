@@ -11,7 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from pathlib import Path
 
-from . import config, memory, shop
+from . import config, memory, shop, watch
 from .claude import SessionFailed, Skipped, Team
 from .meter import LimitReached, Meter
 
@@ -67,6 +67,7 @@ class Line:
         self.ears: threading.Thread | None = None
         self.closing = threading.Event()
         self.gallery = 0
+        self.going_on = (folder / "steps/plan.json").exists()
 
     def _logger(self, show):
         def log(text: str, level: str = "info") -> None:
@@ -213,6 +214,8 @@ The owner's taste:
         gaps: list[str] = []
         self.ears = threading.Thread(target=self._listen, daemon=True)
         self.ears.start()
+        if self.going_on and not change:
+            self.log("Going on from the last save")
         try:
             self._stage("Plan")
             self._plan()
@@ -298,9 +301,11 @@ The owner's taste:
             self.plan["size"] = self.info["size"]
         self.kit = json.loads((config.REPO / "kits/kits.json").read_text())[self.plan["kind"]]
         self.lessons = self.step("lessons", lambda: memory.recall(self.plan["kind"]))
-        self.log(f"Plan: {self.plan['name']}, a {self.plan['size']} {self.plan['kind']}")
+        if not self.going_on:
+            self.log(f"Plan: {self.plan['name']}, a {self.plan['size']} {self.plan['kind']}")
         self.hidden = self.step("hidden", self._write_hidden)
         if self.kit["starter"]:
+            watch.marks.update(shop.PNPM)
             self.db = shop.Database(self.folder / "database")
             self.env = self.db.start()
 
@@ -371,7 +376,8 @@ borrow: good points of the others worth taking.""", self.folder / "desk/choose",
                     return {"winner": self._picked(), "why": "the owner chose it", "borrow": []}
 
         self.choice = self.step("choice", choose)
-        self.log(f"Building design {self.choice['winner']}: {self.choice['why'][:200]}")
+        if not (self.folder / "steps/base.json").exists() and not self.going_on:
+            self.log(f"Building design {self.choice['winner']}: {self.choice['why'][:200]}")
 
     def _picked(self) -> str:
         return config.read_json(self.folder / "pick.json", {}).get("winner", "")
@@ -380,14 +386,20 @@ borrow: good points of the others worth taking.""", self.folder / "desk/choose",
         """A picture cannot show whether a game is fun, so its core is built very small and played first."""
         def make():
             self.log("Making a tiny playable test of the chosen design")
-            self.team.ask("designer", f"""{self.brief()}
-{self.guides()}
+            plan = self.plan
+            self.team.ask("designer", f"""{self.guides()}
 
-The chosen design is in docs/chosen-version/mockup.html. Build only its core action so someone can feel whether it is fun: one
-minute of real play in that look, no menus, no extra features. It will be kept and grown, so set the project up properly.
+This will become {plan['name']}: {plan['summary']}
+Its look: {plan['look']}
+What decides whether it is good: {plan['riskiest']}
+The owner's taste: {memory.taste() or 'not known yet'}
+{self._said()}
+Others build the full game later. You make only a quick test of its core action, so someone can feel whether it is fun before the
+rest is built: one scene, one minute of play, in the look of docs/chosen-version/mockup.html. No title screen, menus, saving, levels
+or settings. Aim for about 400 new lines. The rules go in their own file, because they are kept; the rest may be thrown away.
 {CONTRACT}
-Be quick. Play it once or twice with the browser tool, tune how it feels, and hand it over.""", self.out, schema=DONE,
-                          write=True, shell=True, browse=[], label="playable test", hurry=8)
+Play it once with the browser tool, tune how it feels, and hand it over.""", self.out, schema=DONE,
+                          write=True, shell=True, browse=[], label="playable test", hurry=5)
             shop.save(self.out, "Playable test")
             return True
 
@@ -413,16 +425,22 @@ fun, clear and fair? Say what to keep and the few changes that would make it fee
         winner = self.folder / "versions" / self.choice["winner"]
 
         def lay():
-            self.log("The lead is building the shared base")
+            self.log("Building it" if self.plan["size"] == "small" else "The lead is building the shared base")
             if self.kit["starter"]:
                 if not (self.out / "AGENTS.md").exists():
                     shutil.copytree(config.REPO / "kits/app/starter", self.out, dirs_exist_ok=True)
                 self._fill_starter()
+            elif self.kit["frame"] and not (self.out / "package.json").exists():
+                for frame in self.kit["frame"]:
+                    shutil.copytree(config.REPO / f"kits/{frame}/starter", self.out, dirs_exist_ok=True,
+                                    ignore=shutil.ignore_patterns("node_modules", "dist"))
             shop.start_history(self.out)
             chosen = self.out / "docs/chosen-version"
             chosen.mkdir(parents=True, exist_ok=True)
             shutil.copy2(winner / "mockup.html", chosen / "mockup.html")
             shop.save(self.out, "Chosen design")
+            if self.plan["size"] == "small":
+                return self._alone()
             played = self.step("play-test", self._play_test) if self.plan["kind"] == "game" else ""
             most = self.setup["builders"][self.plan["size"]]
             answer = self.team.ask("lead", f"""{self.brief()}
@@ -454,6 +472,28 @@ Together the parts must keep every promise.""", self.out, schema=PARTS, write=Tr
             return self._untangle(answer, most)
 
         self.parts = self.step("base", lay)
+
+    def _alone(self) -> dict:
+        """Something small is made by one mind in one go. Splitting it only makes the same thing several times."""
+        self.team.ask("lead", f"""{self.brief()}
+{self.guides()}
+
+Build this product yourself, completely. This design was chosen: {self.choice['why']}
+Good points to take from the others: {'; '.join(self.choice['borrow']) or 'none'}
+Its mockup is docs/chosen-version/mockup.html. Open it and make the real product look at least that good. Delete that folder when done.
+{'The project folder is set up and its checks pass. Build inside it.' if self.kit['starter'] or self.kit['frame'] else ''}
+
+Work in this order:
+1. What decides whether it is good: {self.plan['riskiest']} Make only that, use it, and change it until it is right.
+2. Everything else that was promised.
+3. Go through the promises one by one in the running product, on a desktop and a phone screen, and repair what falls short.
+Then stop. A critic who has never seen it uses it next, so do not polish without end.
+{CONTRACT}
+`setup`, `check` and `start` must pass when you finish.""", self.out, schema=DONE, write=True, shell=True,
+                      browse=[] if self.kit["served"] else None, label="building it")
+        self._mend("building it")
+        shop.save(self.out, "First complete version")
+        return {"waves": [], "joins": [], "notes": ""}
 
     @staticmethod
     def _untangle(answer: dict, most: int) -> dict:
@@ -551,7 +591,9 @@ Run the failing command until it passes.""", self.out, schema=DONE, write=True, 
                 critic.result()
 
     def _part(self, number: int, part: dict) -> dict:
-        place = shop.copy_project(self.out, self.folder / "parts" / f"{number}-{re.sub('[^a-zA-Z0-9-]', '-', part['id'])}")
+        place = self.folder / "parts" / f"{number}-{re.sub('[^a-zA-Z0-9-]', '-', part['id'])}"
+        if not (place.exists() and self.team.unfinished(f"part {part['title']}", place)):
+            shop.copy_project(self.out, place)   # otherwise a builder was cut off here, and goes on in its own copy
         joins = "\n".join(f"- {j['between']}: owned by {j['owner']}" for j in self.parts["joins"]) or "- none"
         answer = self.team.ask("builder", f"""{self.brief()}
 {self.guides()}
@@ -779,8 +821,12 @@ listed above.""", snap, RECHECK, f"recheck {turn}", code=any(i["source"].startsw
     def _finish(self) -> list[str]:
         """One full check: every test, the hidden people, and an attack. Then only what failed is looked at again."""
         self.log("Full check: all tests, hidden user checks" + (" and security" if self.kit["security"] else ""))
-        passed = self.step("full-1", lambda: self._mend("the full check", full=True))
-        shop.save(self.out, "Passes the full check" if passed else "After the full check")
+        def whole():
+            fine = self._mend("the full check", full=True)
+            return {"passed": fine, "commit": shop.save(self.out, "Passes the full check" if fine else "After the full check")}
+
+        first = self.step("full-1", whole)
+        passed = first["passed"]
         waiting = [h["id"] for h in self.hidden]
         for turn in range(1, 5):
             snap = self._snapshot(f"final-{turn}")
@@ -813,7 +859,7 @@ listed above.""", snap, RECHECK, f"recheck {turn}", code=any(i["source"].startsw
                     break
             if shop.save(self.out, "Final fixes") == begun:
                 break
-        if shop.git(self.out, "log", "--format=%s", "-1").strip() != "Passes the full check":
+        if shop.save(self.out, "Last fixes") != first["commit"]:   # unchanged work is not checked twice
             passed = self._mend("the last fixes", full=True)
             shop.save(self.out, "Passes the full check" if passed else "After the last fixes")
         gaps = [f"{i['title']}: {i['actual'][:300]}" for i in self._issues()

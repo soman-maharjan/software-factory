@@ -1,6 +1,9 @@
 # Game kit
 
-Build for the browser with TypeScript and Vite. Use plain canvas or Phaser for 2D and Three.js for 3D. Pick the
+The project folder already has TypeScript, Vite, quick tests and lint set up and passing, and `src/kit` with a frame loop, a sharp
+resizing canvas, seeded random numbers, saving, and sound made in code. Use and change them freely; do not set up again.
+
+Build for the browser. Use plain canvas or Phaser for 2D and Three.js for 3D. Pick the
 lightest one that does the job. It must run from static files.
 
 - **Fun first.** Get the core action feeling good before adding content. Input answers within one frame. Add weight:

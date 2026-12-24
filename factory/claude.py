@@ -46,7 +46,7 @@ def clean_env(extra: dict | None = None) -> dict:
     env["PATH"] = f"{config.TOOLS / 'bin'}:{os.environ.get('PATH', '/usr/bin:/bin')}"
     env.setdefault("LANG", "en_US.UTF-8")
     cache = config.HOME / "cache"
-    env.update(npm_config_cache=str(cache / "npm"), npm_config_store_dir=str(cache / "pnpm"),
+    env.update(npm_config_cache=str(cache / "npm"),
                npm_config_audit="false", npm_config_fund="false", UV_CACHE_DIR=str(cache / "uv"),
                XDG_CACHE_HOME=str(cache / "xdg"), NEXT_TELEMETRY_DISABLED="1", CI="1",
                BASH_DEFAULT_TIMEOUT_MS="180000", BASH_MAX_TIMEOUT_MS="600000",
@@ -138,12 +138,13 @@ class Card:
 
     def note(self, event: dict) -> None:
         self.seen = time.time()
-        content = (event.get("message") or {}).get("content")
+        message = event.get("message")   # some events carry plain text here
+        content = message.get("content") if isinstance(message, dict) else None
         if event.get("type") == "user" and isinstance(content, list):
             for part in content:
                 if part.get("type") == "tool_result":
                     self.tools.pop(part.get("tool_use_id"), None)
-        if event.get("type") == "assistant":
+        if event.get("type") == "assistant" and isinstance(content, list):
             for part in content:
                 if part.get("type") == "tool_use":
                     if not event.get("parent_tool_use_id"):
@@ -208,21 +209,25 @@ class Team:
         self.live: set[subprocess.Popen] = set()
         self.board = Board(folder.parent / "live.json")
         watch.install(config.TOOLS / "bin")
+        self.open_file, self.open_lock = folder.parent / "open.json", threading.Lock()
 
     def ask(self, role: str, task: str, cwd: Path, *, schema: dict | None = None, write: bool = False,
             shell: bool = False, read: list[Path] | None = None, browse: list[str] | None = None,
             web: bool = False, phone: bool = False, label: str = "",
             hurry: float = 0) -> Answer:
         cwd.mkdir(parents=True, exist_ok=True)
-        resume, stalls, waits = "", 0, 0
-        prompt = task
-        self._local.session = ""
+        stalls, waits = 0, 0
+        self._local.name, self._local.session = label or role, self.unfinished(label or role, cwd)
+        prompt, resume = self._continue(task)   # a pause or a crash does not make it start again
         while True:
             self._wait_for_room()
             try:
-                return self._run(role, prompt, cwd.resolve(), schema, write, shell,
-                                 [p.resolve() for p in read or []], browse, web, phone, resume, label, hurry)
+                answer = self._run(role, prompt, cwd.resolve(), schema, write, shell,
+                                   [p.resolve() for p in read or []], browse, web, phone, resume, label, hurry)
+                self._keep(cwd, "")
+                return answer
             except Skipped:
+                self._keep(cwd, "")
                 raise
             except LimitReached:
                 waits += 1
@@ -230,6 +235,9 @@ class Team:
                     raise
                 prompt, resume = self._continue(task)
             except SessionFailed as problem:
+                if resume and "No conversation found" in str(problem):
+                    prompt, resume = task, ""
+                    continue
                 if self._outside(str(problem), label or role):
                     prompt, resume = self._continue(task)
                     continue
@@ -258,8 +266,19 @@ class Team:
 
     def _continue(self, task: str) -> tuple[str, str]:
         session = getattr(self._local, "session", "")
-        return ("You were interrupted. Check what is already done, then finish the task.", session) if session \
-            else (task, "")
+        return (f"You were interrupted. Check what is already done, then finish the task. This is the task as it stands now:\n\n{task}",
+                session) if session else (task, "")
+
+    def unfinished(self, name: str, cwd: Path) -> str:
+        """The conversation that was cut off in the middle of this work, if there is one."""
+        return config.read_json(self.open_file, {}).get(f"{name} | {cwd.resolve()}", "")
+
+    def _keep(self, cwd: Path, session: str) -> None:
+        with self.open_lock:
+            open_now, key = config.read_json(self.open_file, {}), f"{self._local.name} | {cwd.resolve()}"
+            if open_now.get(key, "") != session:
+                open_now[key] = session
+                config.write_json(self.open_file, {k: v for k, v in open_now.items() if v})
 
     _local = threading.local()
 
@@ -367,6 +386,8 @@ class Team:
                     card.note(event)
                     effort.restart()
                     if event.get("session_id"):
+                        if event.get("type") == "assistant":   # only now is there something to go on with
+                            self._keep(cwd, event["session_id"])
                         self._local.session = event["session_id"]
                     if event.get("type") == "rate_limit_event":
                         self.meter.report(event.get("rate_limit_info") or {})

@@ -101,7 +101,7 @@ def view(folder: Path) -> dict:
                         "chosen": bool(choice) and choice["winner"] == letter})
     rounds = [r for r in (step(f"review-round-{n}") for n in range(1, 40)) if r]
     usage, rule = Meter().used(), config.limits()
-    built = (folder / "steps/play-test.json").exists() or (folder / "steps/base.json").exists()
+    built = (folder / "steps/choice.json").exists()
     return {
         "id": folder.name, "name": plan.get("name", ""), "request": info["request"], "kind": plan.get("kind"),
         "summary": plan.get("summary", ""), "look": plan.get("look", ""), "promises": plan.get("promises", []),
@@ -151,7 +151,7 @@ class Trial:
                 self.state = {"state": "tool", "run": folder.name, "use": f"cd {out}\n{facts.get('setup')}\n{facts.get('use')}"}
                 return
             if (folder / "database").exists():
-                env = {**shop.Database(folder / "database").start(), "SERVE_DB": "trial"}
+                env = {**shop.Database(folder / "database").start(), **shop.PNPM, "SERVE_DB": "trial"}
             with shop.serve(copy, f"({facts['setup']}) && {facts['start']}", facts.get("path") or "/", env) as url:
                 self.state = {"state": "ready", "run": folder.name, "url": url + (facts.get("path") or "/")}
                 stop.wait()

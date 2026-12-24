@@ -2,6 +2,7 @@ import json, os, subprocess, sys, tempfile, threading, time, unittest, urllib.er
 from pathlib import Path
 from unittest import mock
 
+os.environ["FACTORY_QUIET"] = "1"
 os.environ["FACTORY_HOME"] = tempfile.mkdtemp(prefix="factory-test-")
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from factory import claude, cli, config, dashboard, lab, memory, shop, watch
@@ -184,6 +185,31 @@ print(json.dumps({{'type': 'result', 'result': 'API Error: Your computer went to
         net = [False] + [True] * 20
         with patch, mock.patch.object(claude, "online", lambda: net.pop(0)), mock.patch.object(claude.time, "sleep"):
             self.assertEqual(self.team(folder).ask("lead", "x", folder / "w").text, "done")
+
+    def test_refused_command_is_not_a_crash(self):
+        patch, folder = self.fake("""
+print(json.dumps({'type': 'system', 'subtype': 'permission_denied', 'message': 'Permission to use Bash has been denied'}), flush=True)
+print(json.dumps({'type': 'result', 'result': 'went on'}), flush=True)""")
+        with patch:
+            self.assertEqual(self.team(folder).ask("lead", "x", folder / "w").text, "went on")
+
+    def test_cut_off_work_goes_on_in_the_same_conversation(self):
+        patch, folder = self.fake("""
+if '--resume' in args and args[args.index('--resume') + 1] == 's9':
+    print(json.dumps({'type': 'result', 'result': 'same: ' + first[-40:], 'session_id': 's9'}), flush=True)
+else:
+    print(json.dumps({'type': 'assistant', 'session_id': 's9', 'message': {'content': []}}), flush=True); time.sleep(60)""")
+        with patch:
+            team = self.team(folder)
+            def pause():
+                while not team.unfinished("job", folder / "w"): time.sleep(.05)
+                team.stop()
+            threading.Thread(target=pause).start()
+            with self.assertRaises(KeyboardInterrupt):
+                team.ask("lead", "x", folder / "w", label="job")
+            again = self.team(folder)
+            self.assertIn("same", again.ask("lead", "make it red", folder / "w", label="job").text)
+            self.assertEqual(again.unfinished("job", folder / "w"), "")
 
     def test_does_not_wait_after_the_answer(self):
         patch, folder = self.fake("""

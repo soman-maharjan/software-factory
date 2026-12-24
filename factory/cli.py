@@ -10,6 +10,7 @@ import signal
 import subprocess
 import sys
 import time
+import traceback
 import urllib.request
 import webbrowser
 from pathlib import Path
@@ -198,7 +199,11 @@ def work(folder: Path) -> int:
         print(f"{stop.why}. To go on later: factory resume")
         return 3
     except (SessionFailed, RuntimeError) as problem:
-        line.log(f"Problem: {str(problem)[-1500:]}")
+        line.log(f"Problem: {str(problem)[-1500:]}", "warn")
+        return 1
+    except Exception as problem:   # a fault in the factory itself: say so, never restart in silence
+        (folder / "faults.txt").open("a").write(time.strftime("%d %b %H:%M\n") + traceback.format_exc() + "\n")
+        line.log(f"The factory made a mistake and restarts from the last save: {type(problem).__name__}: {str(problem)[:200]}", "warn")
         return 1
     lab.after_project(info["score"], line.setup)
     lab.tell(f"{line.plan['name']} is ready: {line.out}")

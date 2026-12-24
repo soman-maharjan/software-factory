@@ -5,6 +5,7 @@ judging, the limits or the safety rules: they are not part of the setup, and `cl
 from __future__ import annotations
 
 import json
+import os
 import random
 import shutil
 import subprocess
@@ -67,9 +68,9 @@ def won(old: list[float], new: list[float]) -> bool:
 
 def tell(text: str) -> None:
     print(text)
-    if shutil.which("osascript"):
+    if shutil.which("osascript") and not os.environ.get("FACTORY_QUIET"):   # practice runs stay quiet
         subprocess.run(["osascript", "-e", "on run a", "-e", 'display notification (item 1 of a) with title "Software Factory"',
-                        "-e", "end run", text[:200]], capture_output=True)
+                        "-e", "end run", text[:200]], capture_output=True, timeout=20)
 
 
 def state() -> dict:
