@@ -37,12 +37,12 @@ class Limits(unittest.TestCase):
         self.assertAlmostEqual(Meter().used()["projects"], 0)
 
     def test_project_cap_needs_the_user(self):
-        m = Meter(run="a"); m.report(event(.0)); m.report(event(.26))
+        m = Meter(run="a"); m.report(event(.0)); m.report(event(.29))
         with self.assertRaises(LimitReached) as got: m.check()
         self.assertIsNone(got.exception.until)
 
     def test_week_cap_waits_for_reset(self):
-        for run, a, b in (("a", 0, .25), ("b", .25, .52)):
+        for run, a, b in (("a", 0, .25), ("b", .25, .58)):
             m = Meter(run=run); m.report(event(a)); m.report(event(b))
         with self.assertRaises(LimitReached) as got: Meter(run="c").check()
         self.assertEqual(got.exception.until, SOON)
@@ -68,32 +68,92 @@ class Limits(unittest.TestCase):
 class Lab(unittest.TestCase):
     def test_challenger_cannot_touch_protected_things(self):
         patch = lab.clean([{"path": p, "value": v} for p, v in (
-            ("week_share", "100"), ("limits.week_share", "100"), ("samples", "x"), ("good_score", "0"), ("models.lead", "--dangerously-skip-permissions"),
+            ("week_share", "100"), ("limits.week_share", "100"), ("samples", "x"), ("good_score", "0"), ("least_score", "0"), ("extra.critic", "be kind"), ("versions_to_prove", "1"), ("models.lead", "--dangerously-skip-permissions"),
             ("models.boss", "opus"), ("effort.lead", "max!"), ("builders.big", "500"), ("models.lead", "sonnet"), ("builders.big", "4"))])
         self.assertEqual(patch, {"models": {"lead": "sonnet"}, "builders": {"big": 4}})
 
-    def test_only_a_clear_win_counts(self):
-        self.assertTrue(lab.won([6] * 5, [7] * 5))
-        self.assertFalse(lab.won([6] * 5, [6.5] * 5))
-        self.assertFalse(lab.won([6] * 5, [9, 9, 9, 9, 5]))
-        self.assertFalse(lab.won([6] * 3, [9] * 3))
-
-    def test_worse_projects_undo_the_switch(self):
+    def trying(self, scores, usd=1.0, before=8, kind="game"):
         now = time.time()
+        project = lambda at, score, money, trial=None: {"run": str(at), "at": at, "kind": kind, "size": "small", "score": score,
+                                                       "gaps": 0, "trial": trial, "minutes": 10, "usd": money, "repairs": 1}
         config.write_json(config.HOME / "setup.json", {"models": {"lead": "new"}})
-        config.write_json(lab.STATE, {"last_look": now, "tried": [], "scores": [{"at": now - 100, "score": 8}] * 3 + [{"at": now - 1, "score": 6}] * 2,
-                                      "switches": [{"title": "t", "before": {}, "at": now - 50}]})
-        with mock.patch.object(lab, "tell"): lab.after_project(6, {})
-        self.assertEqual(config.setup()["models"]["lead"], "opus")
+        config.write_json(lab.STATE, {"projects": [project(now - 100 + n, before, 1.0) for n in range(3)] +
+                                      [project(now + n, s, usd, now) for n, s in enumerate(scores)],
+                                      "switches": [{"title": "t", "before": {}, "at": now, "trying": True}]})
+        with mock.patch.object(lab, "tell") as tell: lab.decide()
+        return tell.call_args[0][0] if tell.called else ""
+
+    def test_one_project_decides_nothing(self):
+        self.assertEqual(self.trying([7], usd=2.0), ""); self.assertTrue(lab.trial())
+
+    def test_kept_after_three_good_projects(self):
+        self.assertIn("Kept", self.trying([8, 8, 9], usd=1.2)); self.assertIsNone(lab.trial())
+        self.assertEqual(config.setup()["models"]["lead"], "new")
+
+    def test_undone_when_worse_dearer_or_broken(self):
+        for text, scores, usd in (("lower scores", [7, 7, 7], 1), ("more AI use", [8, 8, 8], 2), ("clearly worse", [5], 1)):
+            self.assertIn(text, self.trying(scores, usd)); self.assertEqual(config.setup()["models"]["lead"], "opus")
         self.assertIn("no upgrade", lab.undo())
+
+    def test_step_must_be_cheaper_or_clearly_better(self):
+        r = lambda mark, usd, checks=True: [{"mark": mark, "usd": usd, "checks": checks}] * 3
+        self.assertTrue(lab.better(r(8, 1), r(8, .7))); self.assertTrue(lab.better(r(7, 1), r(8, 1.2)))
+        for new in (r(7, .5), r(8, 1), r(9, 2), r(9, .5, False)): self.assertFalse(lab.better(r(8, 1), new))
+
+    def test_facts_from_real_records(self):
+        folder = Path(tempfile.mkdtemp()); (folder / "sessions").mkdir()
+        # The order of the fields is Claude Code's: the type does not come first.
+        done = lambda ms, usd: '{"duration_api_ms":1,"session_id":"s","total_cost_usd":%s,"is_error":false,"duration_ms":%s,"type":"result"}\n' % (usd, ms)
+        (folder / "sessions/1224-015807-fix-round-1-3760.jsonl").write_text(
+            '{"type":"user","message":{"content":[{"tool_use_id":"t","is_error":true,"content":"no","type":"tool_result"}]}}\n' + done(60000, .5) + done(60000, .75))
+        (folder / "sessions/1224-015907-plan-3760.jsonl").write_text('{"type":"system"}\n')
+        found = lab.facts(folder)
+        self.assertEqual((found["minutes"], found["usd"], found["repairs"], found["unfinished"]), (2.0, .75, 1, 1))
+        self.assertEqual(found["steps"]["fix-round-1"]["errors"], 1)
+
+    def test_idea_from_project_to_trial(self):
+        folder = config.HOME / "runs/lab1"; out = Path(tempfile.mkdtemp())
+        config.write_json(folder / "run.json", {"out": str(out)})
+        config.write_json(folder / "asks/1.json", {"role": "helper", "label": "lessons", "task": "x", "schema": None, "write": False,
+                                                   "shell": False, "browse": None, "inside": False, "commit": "", "usd": 1, "answer": "a"})
+        config.write_json(lab.STATE, {"projects": [{"run": str(n), "at": n} for n in range(3)]}); (config.HOME / "setup.json").unlink(missing_ok=True)
+        idea = {"found": True, "title": "cheaper", "why": "w", "changes": [{"path": "models.helper", "value": "haiku"}]}
+        lab.take_idea(idea, config.setup())
+        calls = []
+        def ask(self, role, task, cwd, **k):
+            calls.append(self.setup["models"]["helper"])
+            if k.get("label") == "judge":
+                return claude.Answer("", {"marks": [{"name": f"R{n}", "mark": 8, "why": ""} for n in range(1, 7)]}, "s", .1)
+            return claude.Answer("a", None, "s", .5 if calls[-1] == "haiku" else 1)
+        with mock.patch.object(claude.Team, "ask", ask), mock.patch.object(lab, "tell"):
+            self.assertIn("on trial", lab.upgrade(lambda *a: None))
+        self.assertEqual(calls, ["sonnet"] * 2 + ["haiku"] * 3 + ["sonnet"])
+        self.assertEqual(config.setup()["models"]["helper"], "haiku"); self.assertIn("0 of 3", lab.upgrade())
 
 
 class Memory(unittest.TestCase):
-    def test_lessons_that_hurt_are_dropped(self):
-        memory.learn("game", [{"text": "Do this"}], [], {})
-        lesson = memory.recall("game")
-        for _ in range(2): memory.learn("game", [], lesson, {lesson[0]["id"]: "hurt"})
+    def test_lessons_need_proof_and_go_when_they_hurt(self):
+        memory.learn("game", "p1", [{"text": "Do this"}], [], [], {})
+        lesson = memory.waiting("game")
         self.assertEqual(memory.recall("game"), [])
+        memory.learn("game", "p1", [], [lesson[0]["id"]], [], {}); memory.learn("game", "p2", [], [lesson[0]["id"]], [], {})
+        self.assertEqual(memory.recall("game"), [])
+        memory.learn("game", "p3", [], [lesson[0]["id"]], [], {})
+        self.assertEqual(len(memory.recall("game")), 1)
+        for _ in range(2): memory.learn("game", "p4", [], [], lesson, {lesson[0]["id"]: "hurt"})
+        self.assertEqual(memory.recall("game"), [])
+
+
+class Using(unittest.TestCase):
+    def test_people_at_the_same_time_do_not_share_a_folder(self):
+        home = Path(tempfile.mkdtemp()).resolve(); snap = home / "snap"; snap.mkdir()
+        (snap / "factory.json").write_text(json.dumps({"start": "mkdir built && exec python3 -m http.server $PORT --bind 127.0.0.1"}))
+        line = Line.__new__(Line)
+        line.folder, line.kit, line.env = home, {"served": True, "starter": None}, {}
+        plain = lambda folder, command, *_: (["bash", "-c", command], home / "rules")
+        with mock.patch.object(shop, "sandboxed", plain), line._served(snap) as one, line._served(snap) as two:   # the second mkdir would fail in a shared folder
+            self.assertNotEqual(one, two)
+        self.assertFalse((snap / "built").exists()); self.assertEqual(list((home / "looks").iterdir()), [])
 
 
 class Shop(unittest.TestCase):
@@ -185,6 +245,23 @@ print(json.dumps({{'type': 'result', 'result': 'API Error: Your computer went to
         net = [False] + [True] * 20
         with patch, mock.patch.object(claude, "online", lambda: net.pop(0)), mock.patch.object(claude.time, "sleep"):
             self.assertEqual(self.team(folder).ask("lead", "x", folder / "w").text, "done")
+
+    def test_same_error_over_and_over_is_stopped(self):
+        patch, folder = self.fake("""
+print(json.dumps({'type': 'assistant', 'session_id': 's', 'message': {'content': []}}), flush=True)
+for n in range(8):
+    print(json.dumps({'type': 'user', 'message': {'content': [{'type': 'tool_result', 'tool_use_id': 't', 'is_error': True, 'content': f'Error {n} in /a/b{n}/c.ts: something is really not right here at all'}]}}), flush=True)
+time.sleep(60)""")
+        with patch, mock.patch.object(claude, "online", lambda: True), mock.patch.object(claude.time, "sleep"):
+            with self.assertRaisesRegex(claude.SessionFailed, "same error"):
+                self.team(folder).ask("lead", "x", folder / "w")
+
+    def test_builder_goes_on_and_a_fresh_mind_gets_the_full_task(self):
+        patch, folder = self.fake("""
+old = '--resume' in args
+print(json.dumps({'type': 'result', 'result': 'No conversation found' if old else first, 'is_error': old, 'session_id': 's'}), flush=True)""")
+        with patch, mock.patch.object(claude, "online", lambda: True):
+            self.assertIn("everything", self.team(folder).ask("lead", "short", folder / "w", after="gone", fresh="everything").text)
 
     def test_refused_command_is_not_a_crash(self):
         patch, folder = self.fake("""

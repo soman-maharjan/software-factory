@@ -99,7 +99,7 @@ def build(args) -> int:
     if out.exists() and any(out.iterdir()):
         raise SystemExit(f"{out} already has files in it. Choose another folder with --out.")
     config.write_json(RUNS / name / "run.json", {"id": name, "request": request, "out": str(out), "kind": args.kind,
-                                                 "setup": config.setup(), "status": "waiting", "asked": time.time()})
+                                                 "setup": config.setup(), "trial": (lab.trial() or {}).get("at"), "status": "waiting", "asked": time.time()})
     print(show(name, args.quiet))
     return keep_going(RUNS / name)
 
@@ -156,8 +156,12 @@ def keep_going(folder: Path) -> int:
             steps = len(list((folder / "steps").glob("*.json")))
             crashes = 1 if steps > before else crashes + 1
             before = steps
-            if crashes >= 4:
-                print("It crashed four times at the same place. To try again: factory resume", file=sys.stderr)
+            if crashes >= 2:   # the same place twice: more tries would only spend more
+                info = config.read_json(folder / "run.json", {})
+                last = [l["text"] for l in dashboard.lines(folder / "log.jsonl") if l["level"] == "warn"][-1:]
+                config.write_json(folder / "run.json", {**info, "status": "stopped", "why": "It stopped twice at the same place: " + "".join(last)})
+                lab.project_broke(folder)
+                print("It stopped twice at the same place. To try again: factory resume", file=sys.stderr)
                 return 1
             print(f"It stopped unexpectedly. Going on from the last save ({crashes})")
             time.sleep(5 * crashes)
@@ -175,7 +179,7 @@ def keep_going(folder: Path) -> int:
         (folder / "pid").unlink(missing_ok=True)
         if awake:
             awake.terminate()
-    if code == 0 and lab.due() and config.limits()["upgrade_share"]:
+    if code == 0 and lab.state()["idea"] and config.limits()["upgrade_share"]:
         print(lab.upgrade())
     return code
 
@@ -205,7 +209,7 @@ def work(folder: Path) -> int:
         (folder / "faults.txt").open("a").write(time.strftime("%d %b %H:%M\n") + traceback.format_exc() + "\n")
         line.log(f"The factory made a mistake and restarts from the last save: {type(problem).__name__}: {str(problem)[:200]}", "warn")
         return 1
-    lab.after_project(info["score"], line.setup)
+    lab.after_project(folder)
     lab.tell(f"{line.plan['name']} is ready: {line.out}")
     return 0
 
@@ -331,7 +335,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("text", nargs="+")
     p.add_argument("--project")
     p.set_defaults(go=feedback)
-    commands.add_parser("upgrade", help="look for a better way of working now").set_defaults(
+    commands.add_parser("upgrade", help="try the idea your last project gave, if there is one").set_defaults(
         go=lambda a: (ready(), print(lab.upgrade()), 0)[2])
     commands.add_parser("undo", help="take back the last upgrade").set_defaults(go=lambda a: (print(lab.undo()), 0)[1])
     args = parser.parse_args(argv)

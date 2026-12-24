@@ -14,7 +14,7 @@ KINDS = ("game", "app", "website", "tool")
 
 LIMITS = {
     "week_share": 60,       # % of the weekly Claude plan the factory may use
-    "upgrade_share": 15,    # % of that share kept for the upgrade lab
+    "upgrade_share": 5,     # % of that share kept for the upgrade lab
     "project_share": 50,    # % of the projects' share that one project may use
     "at_limit": "wait",     # "wait" for the plan to reset, or "stop" with the best version
 }
@@ -25,8 +25,10 @@ SETUP = {
     "effort": {"lead": "high", "builder": "high", "designer": "high", "critic": "medium",
                "security": "high", "helper": "medium"},
     "versions_to_prove": 3,
-    "builders": {"small": 1, "medium": 3, "big": 6},
-    "good_score": 8,
+    "play_test": True,      # big games: try the core action before the rest is built
+    "builders": {"small": 1, "medium": 1, "big": 6},   # teams only pay off on big projects
+    "good_score": 8,        # on average
+    "least_score": 7,       # for each of works, looks, ease and delight
     "extra": {"lead": "", "builder": "", "designer": "", "critic": "", "security": "", "helper": ""},
 }
 

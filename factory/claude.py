@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import queue
+import re
 import secrets
 import shutil
 import signal
@@ -12,6 +13,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -37,6 +39,16 @@ class Answer:
     text: str
     data: dict | None
     session: str
+    usd: float = 0
+    seconds: float = 0
+
+
+def signature(text: str) -> str:
+    """What a failure is about, without the numbers, times and paths that differ every time."""
+    text = re.sub(r"\x1b\[[0-9;]*m", "", text)
+    text = re.sub(r"(/[\w.@+-]+)+/", "", text)
+    text = re.sub(r"[0-9a-f]{8,}|\d+(\.\d+)?", "#", text)
+    return " ".join(text.split())[-600:]
 
 
 def clean_env(extra: dict | None = None) -> dict:
@@ -117,6 +129,8 @@ class Card:
         self.tools: dict[str, tuple[str, float]] = {}   # what it is waiting for, and since when
         self.since = self.began
         self.last, self.same = "", 0
+        self.failures: dict[str, int] = {}
+        self.hopeless = ""
         self.lock = threading.Lock()
 
     def say(self, text: str) -> bool:
@@ -144,6 +158,8 @@ class Card:
             for part in content:
                 if part.get("type") == "tool_result":
                     self.tools.pop(part.get("tool_use_id"), None)
+                    if part.get("is_error"):
+                        self._failed(str(part.get("content")))
         if event.get("type") == "assistant" and isinstance(content, list):
             for part in content:
                 if part.get("type") == "tool_use":
@@ -160,6 +176,19 @@ class Card:
                         name = Path(str(part["input"].get("file_path", ""))).name
                         self.files = [f for f in self.files if f != name][-7:] + [name]
         self.board.save()
+
+
+    def _failed(self, text: str) -> None:
+        """The same error again and again means the approach is wrong, not that it needs one more try."""
+        what = signature(text)
+        if len(what) < 40:   # such as "nothing found": not a failure worth counting
+            return
+        self.failures[what] = count = self.failures.get(what, 0) + 1
+        if count == 3:
+            self.say("You have now met the same error three times. Your approach does not work. Stop, find the real cause, and take a "
+                     "clearly different way.")
+        elif count >= 7:
+            self.hopeless = text[-200:]
 
 
 class Board:
@@ -209,22 +238,30 @@ class Team:
         self.live: set[subprocess.Popen] = set()
         self.board = Board(folder.parent / "live.json")
         watch.install(config.TOOLS / "bin")
+        self.asks, self.product = folder.parent / "asks", None   # Line sets `product` to its folder
         self.open_file, self.open_lock = folder.parent / "open.json", threading.Lock()
 
     def ask(self, role: str, task: str, cwd: Path, *, schema: dict | None = None, write: bool = False,
             shell: bool = False, read: list[Path] | None = None, browse: list[str] | None = None,
             web: bool = False, phone: bool = False, label: str = "",
-            hurry: float = 0) -> Answer:
+            hurry: float = 0, after: str = "", fresh: str = "") -> Answer:
+        """`after` is an earlier conversation to go on in. `fresh` is the full task, for when a new mind has to take over."""
         cwd.mkdir(parents=True, exist_ok=True)
-        stalls, waits = 0, 0
+        stalls, waits, seen = 0, 0, ""
+        whole = fresh or task
+        ask = {"role": role, "label": label or role, "task": whole, "schema": schema, "write": write, "shell": shell, "browse": browse,
+               "inside": bool(self.product and cwd.resolve() == self.product.resolve()), "commit": self._commit()}
         self._local.name, self._local.session = label or role, self.unfinished(label or role, cwd)
         prompt, resume = self._continue(task)   # a pause or a crash does not make it start again
+        if not resume:
+            prompt, resume = (task, after) if after else (whole, "")
         while True:
             self._wait_for_room()
             try:
                 answer = self._run(role, prompt, cwd.resolve(), schema, write, shell,
                                    [p.resolve() for p in read or []], browse, web, phone, resume, label, hurry)
                 self._keep(cwd, "")
+                config.write_json(self.asks / f"{time.time():.3f}-{uuid.uuid4().hex[:6]}.json", {**ask, "usd": answer.usd, "answer": answer.data or answer.text})
                 return answer
             except Skipped:
                 self._keep(cwd, "")
@@ -236,18 +273,28 @@ class Team:
                 prompt, resume = self._continue(task)
             except SessionFailed as problem:
                 if resume and "No conversation found" in str(problem):
-                    prompt, resume = task, ""
+                    prompt, resume = whole, ""
                     continue
                 if self._outside(str(problem), label or role):
                     prompt, resume = self._continue(task)
                     continue
                 stalls += 1
-                self.log(f"{label or role}: {problem}. Restarting it ({stalls} of 4).", "warn")
-                if stalls >= 4:
+                again, seen = signature(str(problem)) == seen, signature(str(problem))
+                if stalls >= 3:
+                    self.log(f"{label or role}: {problem}. Giving up on this.", "warn")
+                    self._keep(cwd, "")
                     raise
-                time.sleep(min(60, 5 * 3 ** (stalls - 1)))
-                # Twice from where it stopped, then once with a fresh mind.
-                prompt, resume = self._continue(task) if stalls < 3 else (task, "")
+                self.log(f"{label or role}: {problem}. Restarting it.", "warn")
+                time.sleep(5 * stalls)
+                # Once from where it stopped. The same problem again needs a fresh mind.
+                prompt, resume = (whole, "") if again or "same error" in str(problem) else self._continue(task)
+
+    def _commit(self) -> str:
+        """The saved version this work starts from, so that one step can be done again later."""
+        if not self.product or not (self.product / ".git").exists():
+            return ""
+        done = subprocess.run(["git", "rev-parse", "HEAD"], cwd=self.product, capture_output=True, text=True, timeout=30)
+        return done.stdout.strip() if not done.returncode else ""
 
     def _outside(self, problem: str, name: str) -> bool:
         """The computer slept or the internet was gone. That is nobody's failure: wait it out and go on."""
@@ -384,6 +431,8 @@ class Team:
                         tail = (tail + line)[-600:]
                         continue
                     card.note(event)
+                    if card.hopeless:
+                        raise SessionFailed(f"it kept meeting the same error: {card.hopeless}")
                     effort.restart()
                     if event.get("session_id"):
                         if event.get("type") == "assistant":   # only now is there something to go on with
@@ -420,7 +469,7 @@ class Team:
         data = result.get("structured_output")
         if schema and data is None:
             raise SessionFailed("it gave no structured answer")
-        return Answer(text, data, result.get("session_id", ""))
+        return Answer(text, data, result.get("session_id", ""), float(result.get("total_cost_usd") or 0), time.time() - card.began)
 
     def _look(self, card: Card, name: str, quiet: float, effort: "watch.Effort") -> None:
         """Nothing was heard for a moment. Is it working, or stuck?"""

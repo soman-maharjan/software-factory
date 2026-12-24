@@ -75,6 +75,7 @@ def problems(folder: Path, info: dict, live: list[dict], running: bool, log: lis
         if running and not card["ended"] and time.time() - card["seen"] > 300:
             found.append(f"{card['label'].capitalize()} has been quiet for {int((time.time() - card['seen']) / 60)} minutes. "
                          "It is restarted by itself if it stays silent.")
+    found += ["Given up, and listed as missing: " + g["text"] for g in config.read_json(folder / "gaps.json", [])][-4:]
     since = info.get("began", 0)
     found += [e["text"] for e in log if e["level"] == "warn" and e["at"] > max(since, time.time() - 1800)][-3:]
     return found

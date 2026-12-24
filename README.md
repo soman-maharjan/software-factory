@@ -37,11 +37,11 @@ It runs on your Claude plan only: no API keys and no paid extras. The first run 
 
 1. **Plan.** The lead decides everything. Someone else writes user checks that the builders never see.
 2. **Design.** Three quick mockups are drawn. You can pick one on the dashboard, or a critic does. Only that one is built.
-3. **Build.** Something small is built by one Claude in one go. For bigger projects the lead makes a shared base, then up to 6
-   builders work side by side, each owning separate files. A bigger game first gets a tiny playable test, because a picture cannot
+3. **Build.** One Claude builds small and medium projects in one go. For big ones the lead makes a shared base, then up to 6
+   builders work side by side, each owning separate files. A big game first gets a tiny playable test, because a picture cannot
    show whether it is fun. Games, websites and apps start from a base that is already set up and tested.
-4. **Critique.** A fresh Claude uses the product in a real browser and never sees the code. What it finds is fixed, and only
-   the fix is looked at again.
+4. **Critique.** A fresh Claude uses the whole product in a real browser and never sees the code. It tries every promise and scores
+   how it works, looks, how easy it is and how much joy it gives. No score may be low. Whoever built it fixes what was found. At most 3 rounds.
 5. **Finish.** One full check: every test, the hidden user checks and an attempt to break in.
 
 The picture version is in [docs/architecture.html](docs/architecture.html).
@@ -59,9 +59,15 @@ pictures, what changed, the problems found and fixed, anything that needs a look
 
 If you say nothing, it decides by itself. The dashboard works only on your computer, and only its own page can give orders.
 
-**It improves itself.** About once a week, or when Claude Code changes, it looks for a better way of working and races it
-against today's way five times. It switches only on a clear win, tells you, and switches back if your projects get worse. It
-cannot change its own tests, limits or safety rules.
+**It improves itself from your projects.** Nothing is built just for testing.
+
+1. After a project it looks at where time and AI went, and picks at most one idea. Taking a step away comes first.
+2. If it can, it redoes only the step that changes, a few times, from a saved project.
+3. It tries the idea on your next 3 projects and compares them with earlier ones. It keeps it, or switches back if they score
+   lower, need more repairs, or use clearly more AI. If something breaks, it switches back at once.
+
+It tells you each time, and `./factory.sh undo` takes the last change back. Three projects are still weak proof, so undo matters.
+It cannot change its own tests, limits or safety rules. A lesson is used only once 3 projects support it.
 
 ## Nothing runs forever
 
@@ -69,6 +75,8 @@ cannot change its own tests, limits or safety rules.
 - A Claude that goes silent for 6 minutes is restarted from where it was.
 - When a Claude has answered, the factory moves on within seconds. It never waits for what was left running.
 - Every program carries a hidden mark, so servers and helpers are stopped with the Claude that started them, even detached ones.
+- A Claude that keeps meeting the same error is told to change its approach. If that fails too, the work is stopped and listed
+  as missing, so it does not use up your plan.
 - If the control room itself freezes or crashes, it is restarted from the last save, and it says why.
 - After a pause or a crash, each Claude goes on in the conversation it was having.
 
@@ -79,7 +87,7 @@ What was stopped or restarted shows on the dashboard under "Needs a look".
 - Sessions and the products they make run in a sandbox. They can write only in the project's folder and reach only package
   registries. They cannot read the rest of your home folder, and your keys and tokens are not passed on.
 - Programs in the sandbox can reach other services on your own computer, such as a local database without a password.
-- The standard limits are 60% of your weekly plan, with 15% of that for upgrades, and half of the rest for one project.
+- The standard limits are 60% of your weekly plan, with 5% of that for upgrades, and half of the rest for one project.
   There is no time limit. At a limit it waits for your plan to reset, or stops if you prefer.
 - Use is read from Claude Code's own figures. If you use Claude while it works, that counts as the factory's too.
 
