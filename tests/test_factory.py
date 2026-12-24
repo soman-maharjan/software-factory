@@ -175,6 +175,16 @@ print(json.dumps({'type': 'result', 'result': heard}), flush=True)""")
         self.assertEqual(team.board.working(), [])
 
 
+    def test_sleep_and_lost_internet_are_not_failures(self):
+        patch, folder = self.fake(f"""
+count = {str(Path(tempfile.gettempdir()) / f'count-{os.getpid()}')!r}
+n = len(open(count).read()) if os.path.exists(count) else 0
+open(count, 'a').write('x')
+print(json.dumps({{'type': 'result', 'result': 'API Error: Your computer went to sleep mid-response.' if n < 6 else 'done', 'is_error': n < 6, 'session_id': 's1'}}))""")
+        net = [False] + [True] * 20
+        with patch, mock.patch.object(claude, "online", lambda: net.pop(0)), mock.patch.object(claude.time, "sleep"):
+            self.assertEqual(self.team(folder).ask("lead", "x", folder / "w").text, "done")
+
     def test_does_not_wait_after_the_answer(self):
         patch, folder = self.fake("""
 print(json.dumps({'type': 'result', 'result': 'done'}), flush=True)

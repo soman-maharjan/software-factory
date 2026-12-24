@@ -7,6 +7,7 @@ import queue
 import secrets
 import shutil
 import signal
+import socket
 import subprocess
 import tempfile
 import threading
@@ -190,6 +191,14 @@ class Board:
                                                                        "ended", "ok")} for c in self.cards])
 
 
+def online() -> bool:
+    try:
+        socket.create_connection(("api.anthropic.com", 443), timeout=5).close()
+        return True
+    except OSError:
+        return False
+
+
 class Team:
     """Starts sessions for one run. Safe to use from several threads."""
 
@@ -221,6 +230,9 @@ class Team:
                     raise
                 prompt, resume = self._continue(task)
             except SessionFailed as problem:
+                if self._outside(str(problem), label or role):
+                    prompt, resume = self._continue(task)
+                    continue
                 stalls += 1
                 self.log(f"{label or role}: {problem}. Restarting it ({stalls} of 4).", "warn")
                 if stalls >= 4:
@@ -228,6 +240,21 @@ class Team:
                 time.sleep(min(60, 5 * 3 ** (stalls - 1)))
                 # Twice from where it stopped, then once with a fresh mind.
                 prompt, resume = self._continue(task) if stalls < 3 else (task, "")
+
+    def _outside(self, problem: str, name: str) -> bool:
+        """The computer slept or the internet was gone. That is nobody's failure: wait it out and go on."""
+        if "went to sleep" in problem:
+            self.log(f"{name}: the computer was asleep. Going on.")
+        elif online():
+            return False
+        else:
+            self.log("There is no internet. The factory goes on as soon as it is back.", "warn")
+        while not online():
+            if self.stopping.is_set():
+                raise KeyboardInterrupt
+            watch.beat()
+            time.sleep(10)
+        return True
 
     def _continue(self, task: str) -> tuple[str, str]:
         session = getattr(self._local, "session", "")
