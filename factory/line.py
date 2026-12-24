@@ -378,16 +378,20 @@ borrow: good points of the others worth taking.""", self.folder / "desk/choose",
 
     def _play_test(self) -> str:
         """A picture cannot show whether a game is fun, so its core is built very small and played first."""
-        self.log("Making a tiny playable test of the chosen design")
-        self.team.ask("designer", f"""{self.brief()}
+        def make():
+            self.log("Making a tiny playable test of the chosen design")
+            self.team.ask("designer", f"""{self.brief()}
 {self.guides()}
 
 The chosen design is in docs/chosen-version/mockup.html. Build only its core action so someone can feel whether it is fun: one
 minute of real play in that look, no menus, no extra features. It will be kept and grown, so set the project up properly.
 {CONTRACT}
 Be quick. Play it once or twice with the browser tool, tune how it feels, and hand it over.""", self.out, schema=DONE,
-                      write=True, shell=True, browse=[], label="playable test", hurry=8)
-        shop.save(self.out, "Playable test")
+                          write=True, shell=True, browse=[], label="playable test", hurry=8)
+            shop.save(self.out, "Playable test")
+            return True
+
+        self.step("play-test-made", make)   # saved on its own, so a restart does not make it again
         snap = self._snapshot("play-test")
         try:
             return self._use("critic", self.people() + """
